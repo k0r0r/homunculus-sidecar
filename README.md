@@ -5,7 +5,7 @@ agent does, thinks its own quiet stream of thoughts, and slowly builds a memory 
 It is **read-only by design** — on the first stage it observes and records, and never
 touches the agent's context, tools or actions.
 
-> Status: early prototype (v0.5). Deterministic core + optional small local LLM
+> Status: early prototype (v0.5.3). Deterministic core + optional small local LLM
 > (9B class via Ollama) for the actual thoughts; embeddings only during the dream phase.
 > Python 3.12, SQLite only.
 
@@ -106,9 +106,12 @@ Runtime (`runtime/`): `loopd.py` (tick loop, `--interval`, STOP-file = pause),
      `silence(no_events)`
    - top urgency < `min_urgency` (0.25) → `silence(low_drive)`
    - not enough energy for the action → `silence(low_energy)`
-   - `reflect.due()` (importance_trigger <= 0) overrides the pick → `reflect(due:...)`
-5. Execute the action. `note` takes up to `note_batch` (24) events, splits them into
-   chunks of `events_per_thought` (8), asks the LLM for one thought per chunk (fallback:
+   - `reflect.due()` (importance_trigger <= 0) overrides the pick → `reflect(due:...)`;
+     while energy is below the reflect cost the tick spends nothing and waits
+     (`silence(due_pending:save_energy)`) — the reflection cannot starve
+5. Execute the action. `note` takes up to `note_batch` (30) events, splits them into
+   chunks of `events_per_thought` (10) — the prompt carries up to 16 event lines,
+   no silent truncation — and asks the LLM for one thought per chunk (fallback:
    deterministic template), records each thought with its evidence ids and poignancy.
 6. `settle`: energy is spent *only if the action produced something*; the initiating
    drive is discharged (decay × cooldown) and goes on cooldown; affect is appraised.
@@ -132,9 +135,9 @@ Throughput ceiling with an LLM (regen 10/h, 1 unit per thought):
 events/hour  =  (10 / llm_cost) * events_per_thought
 ```
 
-With `events_per_thought = 8` → 80 events/h. `note_batch` should be a multiple of
-`events_per_thought` (24 = 3 × 8), otherwise the last chunk is short and the ceiling
-drops. A busy agent produces ~50–60 events/h, so the budget balances with ~25 % headroom.
+With `events_per_thought = 10` → 100 events/h. `note_batch` should be a multiple of
+`events_per_thought` (30 = 3 × 10), otherwise the last chunk is short and the ceiling
+drops. An aged `importance_trigger` pauses spending until the 5-unit reflection is affordable. A busy agent produces ~50–60 events/h, so the budget balances with ~25 % headroom.
 
 ## Memory
 
