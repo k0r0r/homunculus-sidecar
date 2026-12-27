@@ -158,10 +158,13 @@ def dream(conn, now: float | None = None) -> dict:
     # v0.4b.1 (коллега 27.12.2026): раньше запрос всегда отдавал ОДИН и тот же
     # самый старый эпизод (проверено: 3 сна подряд -> id 1,1,1). Теперь —
     # наименее недавно всплывавший и не чаще раза в nostalgia_cooldown_s.
+    # v0.5.4 (ревизия z): миграция 8 делает backfill last_access=ts и кладёт
+    # индекс idx_episodes_last_access — ORDER BY больше не сканирует таблицу
+    # целиком каждый сон (COALESCE индексом не покрывался).
     old = conn.execute(
         "SELECT id, ts, summary FROM episodes WHERE ts <= ? "
         "  AND (last_access IS NULL OR last_access <= ?) "
-        "ORDER BY COALESCE(last_access, 0) ASC, ts ASC LIMIT 1",
+        "ORDER BY last_access ASC, ts ASC LIMIT 1",
         (now - float(p.get("nostalgia_age_s", 86400)),
          now - float(p.get("nostalgia_cooldown_s", 6 * 3600)))).fetchone()
     if old is not None:

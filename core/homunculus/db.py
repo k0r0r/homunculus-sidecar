@@ -206,8 +206,18 @@ CREATE TABLE IF NOT EXISTS embed_calls (
 CREATE INDEX IF NOT EXISTS idx_embed_calls_ts ON embed_calls(ts);
 """
 
+MIGRATION_8 = """
+-- v0.5.4 (ревизия z, 28.12.2026): ностальгия должна ходить по индексу.
+-- ORDER BY COALESCE(last_access, 0) — выражение, индекс не строится, каждый
+-- сон — полный скан episodes. Лечим: backfill NULL -> ts (новые эпизоды и так
+-- пишутся с last_access=now, NULL остался только у легаси-строк v0.4b) и
+-- индекс по (last_access, ts) для ORDER BY last_access ASC, ts ASC.
+UPDATE episodes SET last_access = ts WHERE last_access IS NULL;
+CREATE INDEX IF NOT EXISTS idx_episodes_last_access ON episodes(last_access, ts);
+"""
+
 MIGRATIONS = [MIGRATION_1, MIGRATION_2, MIGRATION_3, MIGRATION_4, MIGRATION_5, MIGRATION_6,
-              MIGRATION_7]
+              MIGRATION_7, MIGRATION_8]
 
 
 def connect(path: str | Path) -> sqlite3.Connection:
