@@ -22,7 +22,7 @@ from __future__ import annotations
 import json
 import time
 
-from homunculus import affect, beliefs, dream, llm, memory, nudges, reflect
+from homunculus import affect, beliefs, dream, drives, llm, memory, nudges, reflect
 from homunculus.action import Decision, load_params
 from homunculus.tick import settle, tick
 
@@ -86,9 +86,11 @@ def _consume_events(conn, limit: int, motive: str, emo: str, *,
     if not rows:
         # мысль ПО ПАМЯТИ: драйв сработал (urgency>=0.6), новых событий нет.
         # recall даёт контекст, LLM формулирует (драйв -> выборка -> мысль).
+        # v0.5.4: query по-русски (drives.DRIVE_RU) — латинское имя драйва
+        # давало relevance 0.0 по русским мыслям
         if not llm.enabled(conn):
             return {"events": 0, "written": 0, "merged": 0, "detail": None}
-        rec = memory.recall(conn, query=(drive or ""), k=3, now=now)
+        rec = memory.recall(conn, query=drives.drive_query(drive), k=3, now=now)
         lines = [f"воспоминание: {str(x['text'])[:200]}" for x in rec]
         evidence = [x["ref"] for x in rec if x.get("ref")]
         if not lines:
@@ -214,7 +216,9 @@ def run_once(conn, *, now: float | None = None, dt: float | None = None,
     elif dec.action == "nudge":
         p = load_params(conn)
         terms = list(p.get("nudge_query_terms", []) or [])
-        query = " ".join([x for x in [dec.top_drive or ""] + terms if x])
+        # v0.5.4 (ревизия z): query по-русски — recall лексический, латинское
+        # имя драйва обнуляло relevance по русским мыслям (см. drives.DRIVE_RU)
+        query = drives.drive_query(dec.top_drive, terms)
         out["detail"] = nudges.from_recall(
             conn, query=query, to_who=p.get("nudge_to_who", "owner"),
             drive=dec.top_drive, urgency=dec.top_urgency, now=now)

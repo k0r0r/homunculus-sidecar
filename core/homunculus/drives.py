@@ -11,6 +11,34 @@ from dataclasses import dataclass, field
 DRIVE_NAMES = ("curiosity", "coherence", "connection",
                "competence", "rest", "continuity")
 
+# v0.5.4 (ревизия z, 28.12.2026): русская лексика драйвов для recall-запросов.
+# memory.recall считает релевантность лексически (Jaccard по токенам), а мысли
+# гомункул пишет по-русски: запрос «curiosity» давал relevance 0.0 по любой
+# мысли, и nudge/мысль-по-памяти выбирали просто «самое свежее». Здесь —
+# нейтральные слова-темы, которые реально встречаются в тексте мыслей.
+DRIVE_RU = {
+    "curiosity": "любопытство вопрос наблюдение непонятное новое",
+    "coherence": "убеждение вывод согласованность противоречие смысл",
+    "connection": "контакт человек общение собеседник намёк",
+    "competence": "навык умение практика инструмент работа",
+    "rest": "покой тишина сон отдых усталость",
+    "continuity": "память вчерашнее нить время повторение",
+}
+
+
+def drive_query(name: str | None, extra: list[str] | None = None) -> str:
+    """Query для recall по имени драйва: русская лексика + доп-слова.
+
+    Неизвестный драйв -> просто extra (старое поведение: имя драйва как есть).
+    """
+    parts: list[str] = []
+    if name:
+        ru = DRIVE_RU.get(str(name).strip().lower())
+        parts.append(ru if ru else str(name))
+    if extra:
+        parts.extend(str(x) for x in extra if x)
+    return " ".join(parts)
+
 # (accum_per_hour, decay_per_hour, cooldown_hours)
 DEFAULTS = {
     "curiosity":  (0.08, 0.25, 0.5),
