@@ -1,0 +1,9 @@
+[Unit]
+Description=Homunculus loop watchdog (tick_log freshness, restarts, thoughts)
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/homunculus
+ExecStart=/usr/bin/python3 /opt/homunculus/runtime/watch.py --db /var/lib/homunculus/cortex.db --interval 60
+StandardOutput=journal
+StandardError=journal

@@ -1,0 +1,15 @@
+[Unit]
+Description=Homunculus observe daemon (state.db -> cortex.db, read-only)
+After=local-fs.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/homunculus
+ExecStart=/usr/bin/python3 /opt/homunculus/observe/observe.py --loop --interval 5 --limit 500 --state-db /var/lib/homunculus/state.db --cortex-db /var/lib/homunculus/cortex.db
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

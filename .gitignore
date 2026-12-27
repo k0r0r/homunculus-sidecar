@@ -1,0 +1,48 @@
+# databases / dumps of real thoughts — never
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.dump
+backups/
+cortex-snapshot.db
+
+# patch leftovers and backups
+*.bak
+*.bak-*
+*.orig
+*.rej
+*.patch
+__pycache__/
+*.pyc
+
+# secrets and environment
+.env
+.env.*
+*.key
+*.pem
+*.p12
+secrets/
+token*
+*credentials*
+
+# runtime state
+runtime/STOP
+runtime/watch_state.json
+runtime/*_report.*
+runtime/reports/
+logs/
+*.log
+
+# large reference material
+refs/
+venv/
+.venv/
+node_modules/
+
+# editor
+.idea/
+.vscode/
+*.swp
+.DS_Store

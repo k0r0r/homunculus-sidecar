@@ -1,0 +1,246 @@
+"""llm.py — «настоящая» мысль через локальную 8B-модель (Ollama, RTX 4080 .200).
+
+Правило владельца (27.12.2026):
+  * в штиле (no_events) тело крутит дешёвые детерминированные эвристики;
+  * настоящей «мыслью» в метриках считается ТОЛЬКО фактический вызов LLM
+    при срабатывании триггера/драйва (note по событиям, reflect).
+
+Поэтому LLM вызывается из исполнителя действия (loop.py), а не из
+choose_action: выбор действия остаётся детерминированным и бесплатным.
+
+Переключатель и параметры — meta.llm_params (JSON), дефолт enabled=false:
+  enabled, base_url, model, timeout_s, max_tokens (<=150), temperature,
+  think (false — отключает reasoning у qwen3.5), thought_system, reflect_system.
+
+Каждый вызов (ок или ошибка) пишется в таблицу llm_calls (миграция 6) —
+это и есть счётчик «настоящих мыслей» и диагностика задержек.
+"""
+from __future__ import annotations
+
+import json
+import re
+import time
+import urllib.error
+import urllib.request
+
+DEFAULT_LLM_PARAMS = {
+    "enabled": False,
+    "base_url": "http://127.0.0.1:11434",
+    "model": "qwen3.5:9b-q4_K_M",
+    "timeout_s": 60.0,
+    "max_tokens": 150,
+    "temperature": 0.7,
+    "think": False,
+    "thought_system": (
+        "Ты — внутренний голос цифрового гомункула. Ты живёшь рядом с агентом "
+        "и молча наблюдаешь за его работой. Пиши по-русски, от первого лица, "
+        "1–2 ёмких предложения, живой разговорной речью. Не называй себя ИИ, не "
+        "предлагай помощь, не задавай вопросов человеку. Одна конкретная мысль "
+        "о том, что ты заметил. Говори о себе только в единственном числе — «я», "
+        "никогда «мы»/«наш». Без повторов одних и тех же слов."
+    ),
+    "reflect_system": (
+        "Ты — внутренний голос цифрового гомункула. Ниже несколько твоих "
+        "недавних мыслей. Сформулируй один общий вывод-инсайт (1–2 предложения, "
+        "по-русски, от первого лица, только «я» — не «мы»). Без пафоса и без "
+        "пересказа списком."
+    ),
+    # v0.4a (решение Тохи 27.12.2026): значимость мысли 1..10 приходит от LLM
+    # той же строкой ответа («Значимость: N») — без отдельного вызова модели.
+    "poignancy_llm": True,
+    # v0.4b (27.12.2026): живые убеждения — отдельный LLM-вызов kind='belief'
+    "belief_system": (
+        "Ты — внутренний голос цифрового гомункула. На основе своих недавних "
+        "мыслей сформулируй одно убеждение — коротко, от первого лица, "
+        "по-русски, 1–2 предложения. Это вывод, а не пересказ мысли. "
+        "Не называй себя ИИ, не предлагай помощь. "
+        "Если нового убеждения нет — ответь ровно: нечего добавить"
+    ),
+}
+
+MAX_THOUGHT_CHARS = 800
+
+# v0.4a: значимость мысли (1..10) приходит строкой в том же ответе модели
+# («Значимость: 7») — отдельного вызова не нужно. Парсер устойчив к «Важность»,
+# «Значение», двоеточию/тире и к цифре в конце той же строки, что и мысль.
+_POIG_LINE = re.compile(
+    r"(?i)^\s*(?:значимость|важность|значение|оценка)\s*[:\-—–]?\s*(\d{1,2})\s*\.?\s*$")
+_POIG_INLINE = re.compile(
+    r"(?i)[\s,;—–-]*(?:значимость|важность|значение|оценка)\s*[:\-—–]?\s*(\d{1,2})\s*\.?\s*$")
+
+
+def split_poignancy(text: str) -> tuple[str, float | None]:
+    """Вытащить «Значимость: N» из ответа LLM -> (чистый текст, N|None)."""
+    raw = text or ""
+    lines = raw.splitlines()
+    for i in range(len(lines) - 1, -1, -1):
+        m = _POIG_LINE.match(lines[i])
+        if m:
+            n = max(1, min(10, int(m.group(1))))
+            rest = "\n".join(lines[:i] + lines[i + 1:]).strip()
+            return (rest or raw.strip()), float(n)
+    m = _POIG_INLINE.search(raw)
+    if m:
+        n = max(1, min(10, int(m.group(1))))
+        rest = (raw[:m.start()] + raw[m.end():]).strip()
+        return (rest or raw.strip()), float(n)
+    return raw.strip(), None
+
+
+def load_params(conn=None) -> dict:
+    """Дефолты + meta.llm_params (JSON)."""
+    p = dict(DEFAULT_LLM_PARAMS)
+    if conn is None:
+        return p
+    try:
+        row = conn.execute("SELECT value FROM meta WHERE key='llm_params'").fetchone()
+    except Exception:
+        return p
+    if not row:
+        return p
+    try:
+        user = json.loads(row["value"])
+    except Exception:
+        return p
+    p.update(user or {})
+    return p
+
+
+def enabled(conn) -> bool:
+    return bool(load_params(conn).get("enabled"))
+
+
+def _norm_keep_alive(v):
+    """Ollama ждёт число (-1 = не выгружать) или go-duration ("5m").
+    Строка "-1" из meta.llm_params даёт 400: time: missing unit in duration "-1"
+    (поймано 27.12.2026 на живом вызове) — приводим к int."""
+    if isinstance(v, str) and v.strip().lstrip("+-").isdigit():
+        return int(v.strip())
+    return v
+
+
+def _post_chat(p: dict, system: str | None, prompt: str,
+               max_tokens: int | None = None,
+               temperature: float | None = None) -> tuple[str, dict]:
+    """POST {base_url}/api/chat (Ollama native, stream=false, think=<bool>)."""
+    url = str(p.get("base_url", "")).rstrip("/") + "/api/chat"
+    body = {
+        "model": p.get("model"),
+        "messages": ([{"role": "system", "content": system}] if system else [])
+                    + [{"role": "user", "content": prompt}],
+        "stream": False,
+        "think": bool(p.get("think", False)),
+        "options": {
+            "num_predict": int(max_tokens or p.get("max_tokens", 150)),
+            "temperature": float(temperature if temperature is not None
+                                 else p.get("temperature", 0.7)),
+        },
+    }
+    data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    if p.get("keep_alive") is not None:
+        body["keep_alive"] = _norm_keep_alive(p["keep_alive"])   # -1 (число) = не выгружать
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=data,
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=float(p.get("timeout_s", 60.0))) as resp:
+        raw = resp.read()
+    j = json.loads(raw)
+    msg = j.get("message") or {}
+    text = (msg.get("content") or "").strip()
+    if not text and msg.get("thinking"):
+        text = ""  # thinking — не мысль; при think=false его быть не должно
+    usage = {"prompt_tokens": j.get("prompt_eval_count"),
+             "response_tokens": j.get("eval_count")}
+    return text[:MAX_THOUGHT_CHARS], usage
+
+
+def _log_call(conn, kind: str, model: str | None, res: dict) -> None:
+    if conn is None:
+        return
+    try:
+        conn.execute(
+            "INSERT INTO llm_calls(ts, kind, model, ok, latency_ms, "
+            " prompt_tokens, response_tokens, error) VALUES(?,?,?,?,?,?,?,?)",
+            (time.time(), kind, model, 1 if res.get("ok") else 0,
+             int(res.get("latency_ms") or 0),
+             res.get("prompt_tokens"), res.get("response_tokens"),
+             (res.get("error") or "")[:300] or None))
+        conn.commit()
+    except Exception:
+        pass
+
+
+def chat(conn, prompt: str, *, kind: str = "thought",
+         system: str | None = None, max_tokens: int | None = None,
+         temperature: float | None = None) -> dict:
+    """Один вызов модели. Никогда не бросает — возвращает ok/error."""
+    p = load_params(conn)
+    if not p.get("enabled"):
+        return {"ok": False, "skipped": "disabled", "text": "", "error": "disabled"}
+    t0 = time.time()
+    try:
+        text, usage = _post_chat(p, system if system is not None else p.get("thought_system"),
+                                 prompt, max_tokens=max_tokens, temperature=temperature)
+        res = {"ok": bool(text), "text": text, "error": None if text else "empty_response",
+               **usage}
+    except Exception as e:                 # noqa: BLE001
+        res = {"ok": False, "text": "", "error": f"{type(e).__name__}: {e}",
+               "prompt_tokens": None, "response_tokens": None}
+    res["latency_ms"] = int((time.time() - t0) * 1000)
+    _log_call(conn, kind, p.get("model"), res)
+    return res
+
+
+def generate_thought(conn, event_lines: list[str], *, drive: str | None = None,
+                     urgency: float | None = None, emotion: str | None = None,
+                     max_tokens: int | None = None) -> dict:
+    """Собрать prompt из событий и получить одну мысль (source='llm')."""
+    p = load_params(conn)
+    lines = [f"{i + 1}. {str(t)[:220]}" for i, t in enumerate(event_lines[:8])]
+    state = []
+    if drive:
+        state.append(f"драйв «{drive}»" + (f" ({urgency:.2f})" if urgency is not None else ""))
+    if emotion:
+        state.append(f"эмоция: {emotion}")
+    prompt = ("Вот что только что прошло перед тобой (последние события агента):\n"
+              + "\n".join(lines)
+              + ("\n\nТвоё состояние: " + ", ".join(state) + "." if state else "")
+              + "\n\nСкажи одну мысль от первого лица — коротко, по-русски.")
+    ask_poig = bool(p.get("poignancy_llm", True))
+    if ask_poig:
+        prompt += ("\nПосле мысли отдельной строкой напиши, насколько это для тебя важно:"
+                   " «Значимость: N», где N — целое от 1 до 10.")
+    res = chat(conn, prompt, kind="thought", system=p.get("thought_system"),
+               max_tokens=max_tokens)
+    # v0.4a: значимость 1..10 из той же строки ответа (нет строки -> 1.0)
+    clean, poig = split_poignancy(res.get("text") or "")
+    if res.get("ok") and res.get("text"):
+        res["text"] = clean
+    res["poignancy"] = float(poig) if poig is not None else 1.0
+    return res
+
+
+def generate_reflection(conn, focal_texts: list[str],
+                        max_tokens: int | None = None) -> dict:
+    """Фокусные мысли -> один общий инсайт (source='llm')."""
+    p = load_params(conn)
+    lines = [f"{i + 1}. {str(t)[:300]}" for i, t in enumerate(focal_texts[:5])]
+    prompt = ("Твои недавние мысли:\n" + "\n".join(lines)
+              + "\n\nСформулируй один общий вывод-инсайт: что ты из этого понимаешь?")
+    return chat(conn, prompt, kind="reflection", system=p.get("reflect_system"),
+                max_tokens=max_tokens)
+
+
+def generate_belief(conn, item_texts: list[str],
+                    max_tokens: int | None = None) -> dict:
+    """v0.4b: недавние мысли/рефлексии -> одно убеждение (kind='belief').
+
+    Текст убеждения — LLM; привязка к evidence_ids и дедуп/пересмотр —
+    в beliefs.form() (детерминированно). «Нечего добавить» -> ok-ответ с текстом.
+    """
+    p = load_params(conn)
+    lines = [f"{i + 1}. {str(t)[:300]}" for i, t in enumerate(item_texts[:5])]
+    prompt = ("Твои недавние мысли и выводы:\n" + "\n".join(lines)
+              + "\n\nСформулируй одно убеждение (вывод), которое из них следует.")
+    return chat(conn, prompt, kind="belief", system=p.get("belief_system"),
+                max_tokens=max_tokens)

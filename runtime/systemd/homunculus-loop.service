@@ -1,0 +1,15 @@
+[Unit]
+Description=Homunculus thought-loop runner (run_once in a loop, STOP-file switch)
+After=homunculus-observe.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/homunculus
+ExecStart=/usr/bin/python3 -u /opt/homunculus/runtime/loopd.py --db /var/lib/homunculus/cortex.db --interval 60 --stop-file /opt/homunculus/runtime/STOP
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target
