@@ -55,7 +55,8 @@ class TestAffectWiring(unittest.TestCase):
 
     def test_calm_raises_rest_urgency(self):
         # v0.3: «эмоция меняет решение» показываем на rest/calm без событий
-        # (при has_events curiosity и так поднимается до порога — events_first)
+        # (при has_events curiosity поднимается тиком — events_first, v0.5.4
+        # буст перенесён в tick.py: choose_action больше не бустит сам)
         a = affect.Affect()
         a.values["calm"] = 100.0
         mod = affect.modulate_urgencies({"rest": 0.21}, a)
@@ -66,14 +67,26 @@ class TestAffectWiring(unittest.TestCase):
         self.assertEqual(action.choose_action(mod, 100.0, False).action, "dream")
 
     def test_events_first_preempts_low_drive(self):
-        # v0.3: есть события -> curiosity поднимается до порога -> note
+        # v0.5.4 (ревизия z): «восприятие первым» — ответственность tick.py:
+        # он поднимает urgency curiosity ДО порога и передаёт boosted=().
+        # Чистая функция больше НЕ бустит сама (старый буст отменял кулдаун:
+        # satisfy() разрядил curiosity, а events_first поднимал обратно).
+        # 1) бустнутый вход -> note даже при исходном 0.10
+        self.assertEqual(
+            action.choose_action({"curiosity": 0.25}, 100.0, True,
+                                 boosted=("curiosity",)).action,
+            "note")
+        # 2) без буста низкий curiosity больше не спасает: silence(low_drive)
         self.assertEqual(action.choose_action({"curiosity": 0.10}, 100.0, True).action,
-                         "note")
-        # без событий note по памяти не разрешён
+                         "silence")
+        self.assertEqual(action.choose_action({"curiosity": 0.10}, 100.0, True).reason,
+                         "low_drive")
+        # 3) без событий note по памяти не разрешён
         self.assertEqual(action.choose_action({"curiosity": 0.10}, 100.0, False).action,
                          "silence")
-        # энергия ниже стоимости — по-прежнему silence(low_energy)
-        dec = action.choose_action({"curiosity": 0.10}, 1.0, True)
+        # 4) энергия ниже стоимости — по-прежнему silence(low_energy)
+        dec = action.choose_action({"curiosity": 0.25}, 1.0, True,
+                                    boosted=("curiosity",))
         self.assertEqual(dec.action, "silence")
         self.assertEqual(dec.reason, "low_energy")
 

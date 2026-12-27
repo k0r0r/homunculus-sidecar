@@ -145,6 +145,20 @@ def tick(conn, *, now: float | None = None, dt: float | None = None,
 
     # 4) выбор действия: urgency драйвов с поправкой на эмоцию
     urgencies = {n: d.urgency(now) for n, d in ds.drives.items()}
+    # v0.5.4 (ревизия z, 28.12.2026): events_first — восприятие первым, НО
+    # буст получает только curiosity ВНЕ кулдауна. Раньше буст применялся
+    # внутри choose_action к уже обнулённому кулдауном urgency (Drive.urgency
+    # в кулдауне = 0.0) и де-факто отменял его: при постоянном потоке событий
+    # гомункул думал только note, rest/continuity голодали. Буст применяется
+    # ДО аффект-модуляции: эмоция — поправка к естественному драйву, не к форсу.
+    boosted: tuple = ()
+    if he and params.get("events_first", True) \
+            and "curiosity" in ds.drives \
+            and now >= float(ds.drives["curiosity"].cooldown_until or 0.0) \
+            and params.get("action_by_drive", {}).get("curiosity") == "note":
+        mu = float(params.get("min_urgency", 0.25))
+        urgencies["curiosity"] = max(urgencies["curiosity"], mu)
+        boosted = ("curiosity",)
     # v0.3: мысль ПО ПАМЯТИ без событий разрешена только при включённой LLM —
     # драйв сработал (urgency>=0.6), recall даёт контекст, LLM формулирует.
     # При выключенной LLM (и в soak) поведение v0.2 не меняется: note в
@@ -155,7 +169,7 @@ def tick(conn, *, now: float | None = None, dt: float | None = None,
             na.append("note")
         params = dict(params, no_events_actions=na)
     dec = choose_action(aff_mod.modulate_urgencies(urgencies, aff),
-                        energy.total(), he, params)
+                        energy.total(), he, params, boosted=boosted)
 
     # v0.4a (решение Тохи 27.12.2026): рефлексия по накопленной значимости —
     # importance_trigger <= 0 (reflect.due) перебивает обычный выбор действия.

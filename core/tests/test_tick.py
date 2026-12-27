@@ -99,6 +99,61 @@ class TestTickEnergy(unittest.TestCase):
             self.assertEqual(dec.reason, "no_events_low_urgency:coherence")
             conn.close()
 
+    def test_tick_events_first_respects_curiosity_cooldown(self):
+        """v0.5.4 (ревизия z, 28.12.2026): events_first НЕ обнуляет кулдаун.
+
+        Воспроизведение старого бага: curiosity только что отработал note
+        (satisfy разрядил и поставил кулдаун 0.5 ч). При has_events=True
+        события остаются — раньше events_first поднимал urgency curiosity
+        до порга ПРЯМО В choose_action, кулдаун де-факто не действовал, и
+        note выбирался снова каждый тик (rest/continuity голодали).
+        Теперь буст — в tick.py и только вне кулдауна: здесь должен быть
+        silence(low_drive), а не note.
+        """
+        with tempfile.TemporaryDirectory() as td:
+            conn = fresh_db(td)
+            # энергия есть
+            conn.execute("INSERT INTO energy(ts, reserve, bank) VALUES(?,?,?)",
+                         (time.time(), 20.0, 0.0))
+            # curiosity свежеудовлетворён: value разряжен, кулдаун активен
+            conn.execute(
+                "INSERT INTO drives(ts, name, value, urgency, cooldown_until) "
+                "VALUES(?,?,?,?,?)",
+                (time.time(), "curiosity", 0.65, 0.0, 1000.0 + 0.5 * 3600))
+            # остальные драйвы ниже порога — иначе выберутся честно
+            for n in ("coherence", "connection", "competence", "rest", "continuity"):
+                conn.execute(
+                    "INSERT INTO drives(ts, name, value, urgency, cooldown_until) "
+                    "VALUES(?,?,?,?,NULL)", (time.time(), n, 0.05, 0.05))
+            conn.commit()
+            dec = tk.tick(conn, now=1000.0, dt=1.0 / 60.0, has_events=True)
+            self.assertEqual(dec.action, "silence", dec)
+            self.assertEqual(dec.reason, "low_drive", dec)
+            self.assertNotEqual(dec.action, "note")
+            conn.close()
+
+    def test_tick_events_first_boosts_curiosity_not_on_cooldown(self):
+        """Контроль позитивный: тот же кадр, но кулдаун истёк — events_first
+        поднимает curiosity до порога и тик выбирает note (восприятие первым)."""
+        with tempfile.TemporaryDirectory() as td:
+            conn = fresh_db(td)
+            conn.execute("INSERT INTO energy(ts, reserve, bank) VALUES(?,?,?)",
+                         (time.time(), 20.0, 0.0))
+            # urgency 0.0 (кулдаун истёк давно), value мал — буст поднимет
+            conn.execute(
+                "INSERT INTO drives(ts, name, value, urgency, cooldown_until) "
+                "VALUES(?,?,?,?,?)",
+                (time.time(), "curiosity", 0.10, 0.10, 0.0))
+            for n in ("coherence", "connection", "competence", "rest", "continuity"):
+                conn.execute(
+                    "INSERT INTO drives(ts, name, value, urgency, cooldown_until) "
+                    "VALUES(?,?,?,?,NULL)", (time.time(), n, 0.05, 0.05))
+            conn.commit()
+            dec = tk.tick(conn, now=1000.0, dt=1.0 / 60.0, has_events=True)
+            self.assertEqual(dec.action, "note", dec)
+            self.assertEqual(dec.boosted, ("curiosity",), dec)
+            conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

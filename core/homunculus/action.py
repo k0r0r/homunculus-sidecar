@@ -102,6 +102,11 @@ class Decision:
     top_drive: str | None
     top_urgency: float
     cost_tokens: int
+    # v0.5.4 (ревизия z, 28.12.2026): драйвы, чей urgency поднят бустом
+    # events_first (в т.ч. обнулённый кулдауном curiosity). В журнале видно,
+    # что выбор сделан «восприятием первым», а не естественным накоплением;
+    # аффект-модуляция на буст не действует (см. tick.py).
+    boosted: tuple = ()
 
 
 def load_params(conn=None) -> dict:
@@ -124,8 +129,15 @@ def load_params(conn=None) -> dict:
 
 
 def choose_action(drive_urgencies: dict, energy_total: float,
-                  has_events: bool, params: dict | None = None) -> Decision:
-    """Чистая функция выбора действия. Без БД, без LLM, без времени."""
+                  has_events: bool, params: dict | None = None,
+                  *, boosted: tuple = ()) -> Decision:
+    """Чистая функция выбора действия. Без БД, без LLM, без времени.
+
+    boosted — кортеж имён драйвов, чей urgency уже поднят снаружи (v0.5.4:
+    events_first в tick.py поднимает curiosity ДО минимального порога, но
+    только не находящийся на кулдауне; сюда же попадают иные бусты). Для
+    бустнутых драйвов порог min_urgency не проверяется повторно.
+    """
     p = params or DEFAULT_PARAMS
     min_urgency = float(p.get("min_urgency", MIN_URGENCY))
     by_drive = p.get("action_by_drive", ACTION_BY_DRIVE)
@@ -138,13 +150,13 @@ def choose_action(drive_urgencies: dict, energy_total: float,
     # в выборе: иначе он копится до 1.0, всегда наверху и глушит всё через
     # silence(no_action_for:competence) — soak 48 ч дал 2374 таких тика.
     ranked = [(d, u) for d, u in ranked if by_drive.get(d)]
-    if has_events and p.get("events_first", True):
-        # v0.3: восприятие первым — при непустом входе curiosity получает порог
-        # (иначе note раз в ~2 ч по 5 событий, а вход ~48 соб/ч)
-        ranked = [(d, (max(u, min_urgency) if d == "curiosity"
-                       and by_drive.get("curiosity") == "note" else u))
-                  for d, u in ranked]
-        ranked.sort(key=lambda kv: kv[1], reverse=True)
+    boosted = tuple(d for d in boosted if by_drive.get(d))
+    # v0.5.4 (ревизия z): внутренний буст curiosity при has_events УДАЛЁН.
+    # «Восприятие первым» — обязанность вызывающего (tick.py): он знает время и
+    # кулдаун и передаёт уже поднятый urgency + boosted сюда. Чистая функция
+    # больше не притворяется, что urgency 0.10 «достаточно» (старый behaviour
+    # отменял кулдаун: satisfy() разряжал curiosity, а буст тут же поднимал его
+    # до порга — при постоянном потоке событий note глодил rest/continuity).
     if not has_events:
         # без событий рассматриваем ТОЛЬКО драйвы, чьё действие разрешено по памяти:
         # иначе «залипший» curiosity с запрещённым note глушил бы rest/continuity/belief
@@ -153,12 +165,12 @@ def choose_action(drive_urgencies: dict, energy_total: float,
     tu = round(top_urgency, 4)
 
     if energy_total <= 0.0:
-        return Decision("silence", "no_energy", top_drive, tu, 0)
+        return Decision("silence", "no_energy", top_drive, tu, 0, boosted)
 
-    if top_drive is None or top_urgency < min_urgency:
+    if top_drive is None or (top_urgency < min_urgency and top_drive not in boosted):
         if not has_events and drive_urgencies and not ranked:
-            return Decision("silence", "no_events", None, 0.0, 0)
-        return Decision("silence", "low_drive", top_drive, tu, 0)
+            return Decision("silence", "no_events", None, 0.0, 0, boosted)
+        return Decision("silence", "low_drive", top_drive, tu, 0, boosted)
 
     action = by_drive.get(top_drive)
     if action is None:
@@ -171,16 +183,16 @@ def choose_action(drive_urgencies: dict, energy_total: float,
             need = float(p.get("no_events_min_urgency", {}).get(action, min_urgency))
             if top_urgency < need:
                 return Decision("silence", f"no_events_low_urgency:{top_drive}",
-                                top_drive, tu, 0)
+                                top_drive, tu, 0, boosted)
             if energy_total < cost:
-                return Decision("silence", "low_energy", top_drive, tu, 0)
+                return Decision("silence", "low_energy", top_drive, tu, 0, boosted)
             return Decision(action, f"no_events_memory:{top_drive}", top_drive,
-                            tu, cost)
-        return Decision("silence", "no_events", top_drive, tu, 0)
+                            tu, cost, boosted)
+        return Decision("silence", "no_events", top_drive, tu, 0, boosted)
 
     if energy_total < cost:
-        return Decision("silence", "low_energy", top_drive, tu, 0)
-    return Decision(action, f"drive:{top_drive}", top_drive, tu, cost)
+        return Decision("silence", "low_energy", top_drive, tu, 0, boosted)
+    return Decision(action, f"drive:{top_drive}", top_drive, tu, cost, boosted)
 
 
 def read_latest_drives(conn) -> dict:
