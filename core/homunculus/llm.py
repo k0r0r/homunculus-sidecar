@@ -217,7 +217,10 @@ def generate_thought(conn, event_lines: list[str], *, drive: str | None = None,
                      max_tokens: int | None = None) -> dict:
     """Собрать prompt из событий и получить одну мысль (source='llm')."""
     p = load_params(conn)
-    lines = [f"{i + 1}. {str(t)[:220]}" for i, t in enumerate(event_lines[:8])]
+    # v0.5.3 (Дональд 27.12.2026): потолок строк поднят 8 -> 16, чтобы
+    # events_per_thought=10/12 реально доходил до промпта (раньше срез [:8]
+    # молча резал чанк 10 до 8 и потолок событий/ч не поднимался).
+    lines = [f"{i + 1}. {str(t)[:220]}" for i, t in enumerate(event_lines[:16])]
     state = []
     if drive:
         state.append(f"драйв «{drive}»" + (f" ({urgency:.2f})" if urgency is not None else ""))
