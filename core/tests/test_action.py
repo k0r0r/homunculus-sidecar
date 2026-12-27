@@ -10,11 +10,18 @@ from __future__ import annotations
 import os
 import shutil
 import sqlite3
+import sys
 import tempfile
 import time
 import unittest
+from pathlib import Path
 
-from homunculus import action, db
+# v0.5.4 (ревизия z): как в test_core — discover -s core/tests без -t импортирует
+# модули top-level, tests/__init__.py при этом НЕ выполняется; без этой вставки
+# test_action (алфавитно первый) падал с ModuleNotFoundError из корня репо.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from homunculus import action, db  # noqa: E402
 
 LIVE_DB = os.environ.get("HOMUNCULUS_LIVE_DB", "/var/lib/homunculus/cortex.db")
 

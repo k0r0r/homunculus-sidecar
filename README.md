@@ -224,8 +224,10 @@ thoughts into episodes; consolidation waits until embeddings are available.
 ## Running
 
 ```bash
-python3 -m unittest discover -s core/tests      # ~100 tests, no network, no LLM
-python3 -m unittest observe/test_observe.py
+# from the repo root; -t core makes the tests importable from anywhere
+python3 -m unittest discover -s core/tests -t core   # 126 tests, no network, no LLM
+python3 -m unittest discover -s tests                # ...same, from inside core/
+python3 -m unittest observe/test_observe.py           # 6 tests
 python3 runtime/loopd.py --db /var/lib/homunculus/cortex.db --interval 60
 python3 observe/observe.py --state-db /var/lib/homunculus/state.db \
                            --cortex-db /var/lib/homunculus/cortex.db --loop --interval 5
