@@ -220,7 +220,7 @@ def _mark_appraisal(conn, now: float) -> None:
 
 
 def settle(conn, dec: Decision, *, done: bool, now: float | None = None,
-           cost: int | None = None) -> None:
+           cost: int | None = None, appraisal: bool = True) -> None:
     """Расчёт по факту действия (v0.2).
 
     done=True — действие реально что-то произвело: списываем энергию,
@@ -256,8 +256,11 @@ def settle(conn, dec: Decision, *, done: bool, now: float | None = None,
             energy.spend(spend)
         if dec.top_drive:
             ds.satisfy(dec.top_drive, now)
-        aff.apply(aff_mod.appraise(dec.action, done))
-        _mark_appraisal(conn, now)
+        # v0.6 (Q5): appraisal=False для note — эмоцию даёт LLM-строка
+        # (affect.apply_emotion), stub-оценка дала бы двойной счёт.
+        if appraisal:
+            aff.apply(aff_mod.appraise(dec.action, done))
+            _mark_appraisal(conn, now)
 
     save_state(conn, ds, energy, aff, now, ds_prev=ds_prev, e_prev=e_prev,
                aff_prev=aff_prev)

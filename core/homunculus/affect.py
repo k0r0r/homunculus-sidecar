@@ -34,14 +34,37 @@ def _clamp(x: float, lo: float = 0.0, hi: float = MAX) -> float:
     return lo if x < lo else hi if x > hi else x
 
 
+def recompute_vad(values: dict) -> list:
+    """v0.6 (Q3): VAD — ПРОИЗВОДНОЕ от 8 аффектов (0..100), не состояние.
+
+    Линейная свёртка по классическим PAD-осям (антагонисты модели не дают
+    больших ± одновременно); нейтральное состояние честно даёт [0, 0, 0].
+    Хранить отдельным полем нельзя: оно разъезжается с аффектами.
+    """
+    def g(k: str) -> float:
+        return float(values.get(k, 0.0) or 0.0)
+
+    valence = ((g("joy") + g("trust") + g("calm")) / 3.0
+               - (g("sadness") + g("anger") + g("fear")) / 3.0)
+    arousal = ((g("anger") + g("fear") + g("anticipation") + g("joy")) / 4.0
+               - (g("calm") + g("sadness") + g("boredom")) / 3.0)
+    dominance = ((g("trust") + g("anger")) / 2.0
+                 - (g("fear") + g("sadness")) / 2.0)
+    return [_clamp(x / 100.0, -1.0, 1.0) for x in (valence, arousal, dominance)]
+
+
 @dataclass
 class Affect:
     """Mutable affective state. `turn` — номер хода/тика (для лока)."""
     values: dict = field(default_factory=lambda: {k: 0.0 for k in AFFECTS})
     baseline: dict = field(default_factory=lambda: {k: 0.0 for k in AFFECTS})
-    vad: list = field(default_factory=lambda: [0.0, 0.0, 0.0])
     turn: int = 0
     locked_until: dict = field(default_factory=dict)  # name -> turn
+
+    @property
+    def vad(self) -> list:
+        """v0.6 (Q3): производное от values — всегда свежее, дрейфа нет."""
+        return recompute_vad(self.values)
 
     # --- decay -----------------------------------------------------------
     def decay(self, dt_hours: float) -> None:
@@ -84,29 +107,28 @@ class Affect:
             self.values[weaker] = new_lo
             self.locked_until[weaker] = self.turn + LOCK_TURNS
 
-    # --- VAD -------------------------------------------------------------
-    def update_vad(self, v=None, a=None, d=None) -> None:
-        if v is not None:
-            self.vad[0] = _clamp(v, -1.0, 1.0)
-        if a is not None:
-            self.vad[1] = _clamp(a, -1.0, 1.0)
-        if d is not None:
-            self.vad[2] = _clamp(d, -1.0, 1.0)
-
     # --- snapshot --------------------------------------------------------
     def snapshot(self) -> dict:
         return {
-            "vad": list(self.vad),
+            "vad": self.vad,
             "affects": dict(self.values),
             "baseline": dict(self.baseline),
         }
 
-    def dominant(self) -> str:
+    def dominant(self) -> str | None:
+        """v0.6 (Q3): на нулях — None, а не первый ключ AFFECTS ('joy').
+
+        Раньше newborn-снимок и каждый пустой тик врали «joy» в tone и в
+        промпте LLM («эмоция: joy») — ровно та нечестность, которую убираем.
+        """
+        top = max(self.values.values()) if self.values else 0.0
+        if top <= 0.01:
+            return None
         return max(self.values, key=self.values.get)
 
     def to_row(self) -> tuple:
         return (json.dumps(self.vad), json.dumps(self.values),
-                json.dumps(self.baseline), self.dominant())
+                json.dumps(self.baseline), self.dominant() or "neutral")
 
     def snapshot_key(self) -> tuple:
         return (tuple(round(x, 3) for x in self.vad),
@@ -116,9 +138,9 @@ class Affect:
 
 def from_snapshot(snap: dict) -> Affect:
     a = Affect()
-    a.vad = list(snap.get("vad", [0.0, 0.0, 0.0]))
     a.values.update({k: float(v) for k, v in snap.get("affects", {}).items() if k in a.values})
     a.baseline.update({k: float(v) for k, v in snap.get("baseline", {}).items() if k in a.baseline})
+    # v0.6 (Q3): сохранённый vad_json игнорируем — VAD производное от values
     return a
 
 
@@ -145,7 +167,8 @@ def load(conn) -> Affect:
 def save(conn, a: Affect, ts: float) -> None:
     conn.execute(
         "INSERT INTO affect(ts, vad_json, affects_json, baseline_json, tone) VALUES(?,?,?,?,?)",
-        (ts, json.dumps(a.vad), json.dumps(a.values), json.dumps(a.baseline), a.dominant()),
+        (ts, json.dumps(a.vad), json.dumps(a.values), json.dumps(a.baseline),
+         a.dominant() or "neutral"),
     )
 
 
@@ -184,3 +207,82 @@ def modulate_urgencies(urgencies: dict, a: Affect) -> dict:
             out[drive] = _clamp(out[drive] * (1.0 + k * a.values.get(aff, 0.0) / MAX),
                                 0.0, 1.0)
     return out
+
+
+# --- v0.6 (Q5): эмоция из LLM -> аффект -------------------------------------
+# Меню меток — главный способ борьбы с незнакомыми: модель выбирает из списка
+# в промпте (llm.generate_thought). delta = base × poignancy / 10 -> 0.4..5.0,
+# тот же масштаб, что у APPRAISAL. Незнакомая метка — no-op + счётчик в meta:
+# расширяем таблицу по телеметрии, а не по догадке.
+
+EMOTION_LABELS = {
+    "интерес":     ("anticipation", 5.0),
+    "любопытство": ("anticipation", 5.0),
+    "радость":     ("joy", 5.0),
+    "удивление":   ("anticipation", 4.0),
+    "спокойствие": ("calm", 5.0),
+    "доверие":     ("trust", 5.0),
+    "тревога":     ("fear", 4.0),
+    "раздражение": ("anger", 4.0),
+    "скука":       ("boredom", 4.0),
+    "грусть":      ("sadness", 4.0),
+}
+
+
+def _bump_meta_count(conn, key: str, field: str | None = None) -> None:
+    """Счётчик в meta: key без field — целое; с field — JSON-словарь."""
+    if conn is None:
+        return
+    try:
+        row = conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        if field is None:
+            try:
+                cur = int(row["value"]) if row else 0
+            except Exception:
+                cur = 0
+            val = str(cur + 1)
+        else:
+            try:
+                d = json.loads(row["value"]) if row else {}
+            except Exception:
+                d = {}
+            d[field] = int(d.get(field, 0)) + 1
+            val = json.dumps(d, ensure_ascii=False)
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES(?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, val))
+        conn.commit()
+    except Exception:
+        pass
+
+
+def apply_emotion(conn, label: str | None, poignancy: float, now: float,
+                  *, source: str = "llm") -> dict:
+    """Применить эмоцию от LLM к аффекту (load -> apply -> save).
+
+    v0.6 (Q5, условия ревью):
+      1) только source='llm' — при llm.enabled=false эмоция не применяется;
+      2) НЕ мутировать объект до settle: settle() перечитывает affect из БД,
+         поэтому отдельная запись load-apply-save после record_thought;
+      3) телеметрия meta.emotion_counts по меткам (анти-перекос — по данным).
+    """
+    if source != "llm":
+        return {"applied": False, "reason": "source"}
+    lab = (label or "").strip().lower().strip(".,;:!?")
+    if not lab:
+        return {"applied": False, "reason": "empty"}
+    hit = EMOTION_LABELS.get(lab)
+    if not hit:
+        _bump_meta_count(conn, "emotion_unknown_count")
+        _bump_meta_count(conn, "emotion_unknown_labels", lab)
+        return {"applied": False, "reason": "unknown", "label": lab}
+    aff_name, base = hit
+    poig = max(1.0, min(10.0, float(poignancy or 1.0)))
+    delta = base * poig / 10.0
+    a = load(conn)
+    a.apply({aff_name: delta})
+    save(conn, a, now)
+    _bump_meta_count(conn, "emotion_counts", lab)
+    conn.commit()
+    return {"applied": True, "label": lab, "affect": aff_name,
+            "delta": round(delta, 3)}

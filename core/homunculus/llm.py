@@ -108,6 +108,45 @@ def split_relation(text: str) -> tuple[str, str | None, int | None]:
     return raw.strip(), None, None
 
 
+# v0.6 (Q5): строка эмоции из ответа generate_thought — по меню из промпта.
+# Незнакомая метка НЕ маппится по похожести: no-op + счётчик (affect.apply_emotion).
+_EMO_LINE = re.compile(
+    r"(?i)^\s*эмоция\s*[:\-—–]?\s*([А-Яа-яЁёA-Za-z][А-Яа-яЁёA-Za-z\-]*)\s*[.!]?\s*$")
+
+
+def split_emotion(text: str) -> tuple[str, str | None]:
+    """Вытащить «Эмоция: <метка>» из ответа LLM -> (чистый текст, метка|None)."""
+    raw = text or ""
+    lines = raw.splitlines()
+    for i in range(len(lines) - 1, -1, -1):
+        m = _EMO_LINE.match(lines[i])
+        if m:
+            label = m.group(1).strip().lower()
+            rest = "\n".join(lines[:i] + lines[i + 1:]).strip()
+            return (rest or raw.strip()), label
+    return raw.strip(), None
+
+
+def _bump_meta_count(conn, key: str, field: str) -> None:
+    """Телеметрия v0.6 (Q7): счётчики в meta как JSON-словарь."""
+    if conn is None:
+        return
+    try:
+        row = conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        try:
+            d = json.loads(row["value"]) if row else {}
+        except Exception:
+            d = {}
+        d[field] = int(d.get(field, 0)) + 1
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES(?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, json.dumps(d, ensure_ascii=False)))
+        conn.commit()
+    except Exception:
+        pass
+
+
 def load_params(conn=None) -> dict:
     """Дефолты + meta.llm_params (JSON)."""
     p = dict(DEFAULT_LLM_PARAMS)
@@ -217,7 +256,7 @@ def generate_thought(conn, event_lines: list[str], *, drive: str | None = None,
                      max_tokens: int | None = None) -> dict:
     """Собрать prompt из событий и получить одну мысль (source='llm')."""
     p = load_params(conn)
-    # v0.5.3 (Дональд 27.12.2026): потолок строк поднят 8 -> 16, чтобы
+    # v0.5.3 (27.12.2026): потолок строк поднят 8 -> 16, чтобы
     # events_per_thought=10/12 реально доходил до промпта (раньше срез [:8]
     # молча резал чанк 10 до 8 и потолок событий/ч не поднимался).
     lines = [f"{i + 1}. {str(t)[:220]}" for i, t in enumerate(event_lines[:16])]
@@ -228,19 +267,48 @@ def generate_thought(conn, event_lines: list[str], *, drive: str | None = None,
         state.append(f"эмоция: {emotion}")
     prompt = ("Вот что только что прошло перед тобой (последние события агента):\n"
               + "\n".join(lines)
-              + ("\n\nТвоё состояние: " + ", ".join(state) + "." if state else "")
-              + "\n\nСкажи одну мысль от первого лица — коротко, по-русски.")
+              + ("\n\nТвоё состояние: " + ", ".join(state) + "." if state else ""))
+    # v0.6 (Q7, 27.12.2026): «Значимость: N» ПЕРВОЙ строкой — раньше
+    # она была последней и гибла первой при обрезке max_tokens=150, поэтому
+    # split_poignancy не находил её и poignancy падала в дефолт 1.0.
     ask_poig = bool(p.get("poignancy_llm", True))
+    try:
+        from homunculus.affect import EMOTION_LABELS
+        menu = ", ".join(EMOTION_LABELS.keys())
+    except Exception:
+        menu = "интерес, любопытство, радость, удивление, спокойствие, доверие, тревога, раздражение, скука, грусть"
+    prompt += "\n\nОтвет строго в таком порядке:"
+    n = 0
     if ask_poig:
-        prompt += ("\nПосле мысли отдельной строкой напиши, насколько это для тебя важно:"
-                   " «Значимость: N», где N — целое от 1 до 10.")
+        n += 1
+        prompt += (f"\n{n}) первой строкой «Значимость: N», где N — целое от 1 до 10;")
+    n += 1
+    prompt += (f"\n{n}) одна мысль от первого лица — коротко, по-русски, 1–2 предложения;")
+    n += 1
+    prompt += ("\n" + f"{n}) последней строкой «Эмоция: <слово из списка>», где слово — "
+               "одно из: " + menu + ".")
     res = chat(conn, prompt, kind="thought", system=p.get("thought_system"),
                max_tokens=max_tokens)
-    # v0.4a: значимость 1..10 из той же строки ответа (нет строки -> 1.0)
-    clean, poig = split_poignancy(res.get("text") or "")
+    raw = res.get("text") or ""
+    # v0.6 (Q5): эмоция — отдельной строкой; вырезаем её до/после значимости
+    clean, emo_label = split_emotion(raw)
+    clean, poig = split_poignancy(clean)
     if res.get("ok") and res.get("text"):
         res["text"] = clean
-    res["poignancy"] = float(poig) if poig is not None else 1.0
+    # v0.6 (Q7, условие ревью): 2.5 только для trunc (модель увлеклась,
+    # ответ упёрся в max_tokens); no-line — честный 1.0. Телеметрия — в meta.
+    if poig is not None:
+        src, poig_v = "line", float(poig)
+    else:
+        mt = int(max_tokens or p.get("max_tokens", 150))
+        truncated = int(res.get("response_tokens") or 0) >= mt - 2
+        src = "trunc" if truncated else "noline"
+        poig_v = 2.5 if truncated else 1.0
+    res["poignancy"] = poig_v
+    res["poignancy_source"] = src
+    res["emotion"] = emo_label
+    if res.get("ok"):
+        _bump_meta_count(conn, "poignancy_source_counts", src)
     return res
 
 

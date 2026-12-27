@@ -82,6 +82,7 @@ def _consume_events(conn, limit: int, motive: str, emo: str, *,
     detail = None
     llm_info = None
     n_llm = 0
+    emotions: list = []          # v0.6 (Q5): квитанции apply_emotion за note
 
     if not rows:
         # мысль ПО ПАМЯТИ: драйв сработал (urgency>=0.6), новых событий нет.
@@ -110,9 +111,14 @@ def _consume_events(conn, limit: int, motive: str, emo: str, *,
         r = memory.record_thought(conn, text, motive=motive, poignancy=poig,
                                   evidence_ids=(",".join(evidence) or None),
                                   emotion_snapshot=emo, source="llm", llm=1)
+        emotions = []
         if r.get("written"):
             reflect.note_poignancy(conn, poig)
             written = 1
+            # v0.6 (Q5): эмоция из LLM -> affect (только source='llm')
+            if res.get("emotion"):
+                emotions.append(affect.apply_emotion(
+                    conn, res.get("emotion"), poig, now, source="llm"))
         else:
             r["merged_evidence"] = memory.append_evidence(
                 conn, r["dup_of"], evidence)
@@ -120,7 +126,8 @@ def _consume_events(conn, limit: int, motive: str, emo: str, *,
         r["source"], r["llm"] = "llm", 1
         return {"events": 0, "written": written, "merged": merged, "detail": r,
                 "llm_calls": n_llm,
-                "llm": llm_info, "memory_recall": evidence}
+                "llm": llm_info, "memory_recall": evidence,
+                "emotions": emotions}
 
     chunk_size = max(1, int(chunk_size or 5))
     for i in range(0, len(rows), chunk_size):
@@ -130,6 +137,7 @@ def _consume_events(conn, limit: int, motive: str, emo: str, *,
         evidence = [f"e:{x}" for x in ids]
         text, src, llm_flag = "", "heuristic", 0
         poig = 1.0                                               # v0.4a: 1..10 от LLM
+        emo_label = None                                         # v0.6 (Q5)
         if lines and llm.enabled(conn):
             res = llm.generate_thought(conn, lines, drive=drive,
                                        urgency=urgency, emotion=emotion)
@@ -140,6 +148,7 @@ def _consume_events(conn, limit: int, motive: str, emo: str, *,
             if res.get("ok") and res.get("text"):
                 text, src, llm_flag = res["text"], "llm", 1
                 poig = float(res.get("poignancy") or 1.0)
+                emo_label = res.get("emotion")
         if not text:
             text = heuristic_thought(chunk)
         if not text:
@@ -152,6 +161,10 @@ def _consume_events(conn, limit: int, motive: str, emo: str, *,
         if r.get("written"):
             reflect.note_poignancy(conn, poig)
             written += 1
+            # v0.6 (Q5, условие 1 ревью): эмоция применяется ТОЛЬКО из LLM
+            if llm_flag == 1 and emo_label:
+                emotions.append(affect.apply_emotion(
+                    conn, emo_label, poig, now, source="llm"))
         else:
             r["merged_evidence"] = memory.append_evidence(
                 conn, r["dup_of"], evidence)
@@ -162,6 +175,8 @@ def _consume_events(conn, limit: int, motive: str, emo: str, *,
         detail = r
     out = {"events": len(rows), "written": written, "merged": merged,
            "detail": detail, "llm_calls": n_llm}
+    if emotions:
+        out["emotions"] = emotions
     if llm_info is not None:
         out["llm"] = llm_info
     return out
@@ -180,7 +195,9 @@ def run_once(conn, *, now: float | None = None, dt: float | None = None,
     cost = None   # v0.3.1: фактическая цена действия (LLM-вызовы), None -> dec.cost_tokens
 
     aff = affect.load(conn)
-    emo = json.dumps({"dominant": aff.dominant(),
+    # v0.6 (Q3): на нулях dominant() = None -> в снимок честный "neutral"
+    dom = aff.dominant()
+    emo = json.dumps({"dominant": dom or "neutral",
                       "vad": [round(x, 2) for x in aff.vad]}, ensure_ascii=False)
 
     if dec.action == "note":
@@ -188,7 +205,7 @@ def run_once(conn, *, now: float | None = None, dt: float | None = None,
         batch = int(p_note.get("note_batch", 5))
         res = _consume_events(conn, batch, dec.reason, emo, now=now,
                               drive=dec.top_drive, urgency=dec.top_urgency,
-                              emotion=aff.dominant(),
+                              emotion=dom,
                               chunk_size=int(p_note.get("events_per_thought", 5)))
         out["detail"] = res
         if res.get("llm") is not None:
@@ -242,5 +259,10 @@ def run_once(conn, *, now: float | None = None, dt: float | None = None,
         done = bool(res.get("episodes_made") or res.get("consolidated")
                     or res.get("phi_semantic") or res.get("nostalgia"))
 
-    settle(conn, dec, done=done, now=now, cost=cost)
+    # v0.6 (Q5, условие 2 ревью): не двойной счёт — для note stub-APPRAISAL
+    # в settle() НЕ применяем (эмоцию даёт LLM-строка; при выключенной LLM
+    # note аффект не меняет вовсе — детерминизм soak цел). Stub остаётся для
+    # silence/boredom и прочих действий.
+    settle(conn, dec, done=done, now=now, cost=cost,
+           appraisal=(dec.action != "note"))
     return out
