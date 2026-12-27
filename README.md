@@ -5,7 +5,7 @@ agent does, thinks its own quiet stream of thoughts, and slowly builds a memory 
 It is **read-only by design** — on the first stage it observes and records, and never
 touches the agent's context, tools or actions.
 
-> Status: early prototype (v0.4b.1). Deterministic core + optional small local LLM
+> Status: early prototype (v0.5). Deterministic core + optional small local LLM
 > (9B class via Ollama) for the actual thoughts; embeddings only during the dream phase.
 > Python 3.12, SQLite only.
 
@@ -140,9 +140,18 @@ drops. A busy agent produces ~50–60 events/h, so the budget balances with ~25 
 
 - `thoughts` — the stream; `poignancy` (1–10) is stored once at write time;
 - `reflections` — insights over focal thoughts, with `evidence_ids` and `depth`;
-- `beliefs` — statements with `confidence`, `state` (`active` / `superseded`),
-  mandatory `evidence_ids`; a repeat reinforces confidence, a contradiction supersedes;
+- `beliefs` — statements with `confidence`, `state` (`active` / `superseded` / `dormant`),
+  mandatory `evidence_ids`; the LLM labels its relation to the top-3 active beliefs in
+  the same reply (`Отношение: new | repeat <id> | contradiction <id>`): repeat raises
+  confidence (full step), contradiction supersedes the old one; no line / id not from
+  the prompt → lexical heuristic fallback (dup ≥ 0.80, near 0.60–0.80 half step,
+  negation). A similarity match still wins over «new» — no exact duplicates.
+  Above `max_active_hard` (200) the weakest (confidence↓, age) become `dormant`
+  (excluded from dedupe and from the prompt);
 - `recall` — `0.5*recency + 3*relevance + 2*importance`, min-max normalised;
+  candidates: `thoughts`, `reflections`, `episodes` (dissolved=0, ref `ep:<id>`),
+  `semantic` (ref `sem:<id>`, importance `semantic_importance` 6.0); flags
+  `include_episodes` / `include_semantic` turn the last two off;
   relevance is lexical by default (no embeddings needed to run);
 - dedupe (T2): a near-duplicate thought is not thrown away — new event ids are appended
   to the existing thought's evidence instead of losing the input.
@@ -229,9 +238,9 @@ as a note, not an alert; a real alert is "no ticks for 3× interval".
 
 ## Roadmap
 
-- **v0.5** — beliefs: let the LLM label the relation to existing beliefs in the same
-  reply (`new | repeat | contradiction`) instead of the lexical heuristic; let `recall`
-  read `episodes` / `semantic`; cap active beliefs (dormant/archive state);
+- **v0.5** (done) — beliefs: the LLM labels the relation to existing beliefs in the
+  same reply (`new | repeat | contradiction`), lexical heuristic as fallback; `recall`
+  reads `episodes` / `semantic`; `max_active_hard` caps active beliefs (`dormant`);
 - **later** — skills/gene lineage (what the organism learned → capsules), reproduction as
   an *emergent* conclusion (a belief that "the world is mortal"), never a timer;
 - **later** — optional feedback channel (a "want" the host agent may read), calibration

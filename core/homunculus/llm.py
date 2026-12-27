@@ -1,4 +1,4 @@
-"""llm.py — «настоящая» мысль через локальную 9B-модель (Ollama).
+"""llm.py — «настоящая» мысль через локальную 8B-модель (Ollama).
 
 Правило владельца (27.12.2026):
   * в штиле (no_events) тело крутит дешёвые детерминированные эвристики;
@@ -85,6 +85,27 @@ def split_poignancy(text: str) -> tuple[str, float | None]:
         rest = (raw[:m.start()] + raw[m.end():]).strip()
         return (rest or raw.strip()), float(n)
     return raw.strip(), None
+
+
+# v0.5 (28.12.2026): «Отношение: новое|повтор <id>|противоречие <id>» — отдельной
+# строкой ответа generate_belief. Только начало строки: слово «отношение»
+# внутри мысли не вырезаем.
+_REL_LINE = re.compile(
+    r"(?i)^\s*отношение\s*[:\-—–]?\s*(новое|повтор|противоречие)\b\s*#?(\d+)?\s*\.?\s*$")
+
+
+def split_relation(text: str) -> tuple[str, str | None, int | None]:
+    """Вытащить «Отношение: ...» -> (чистый текст, kind|None, id|None)."""
+    raw = text or ""
+    lines = raw.splitlines()
+    for i in range(len(lines) - 1, -1, -1):
+        m = _REL_LINE.match(lines[i])
+        if m:
+            kind = m.group(1).lower()
+            rid = int(m.group(2)) if m.group(2) else None
+            rest = "\n".join(lines[:i] + lines[i + 1:]).strip()
+            return (rest or raw.strip()), kind, rid
+    return raw.strip(), None, None
 
 
 def load_params(conn=None) -> dict:
@@ -232,15 +253,36 @@ def generate_reflection(conn, focal_texts: list[str],
 
 
 def generate_belief(conn, item_texts: list[str],
+                    existing: list[tuple[int, str]] | None = None,
                     max_tokens: int | None = None) -> dict:
     """v0.4b: недавние мысли/рефлексии -> одно убеждение (kind='belief').
 
-    Текст убеждения — LLM; привязка к evidence_ids и дедуп/пересмотр —
-    в beliefs.form() (детерминированно). «Нечего добавить» -> ok-ответ с текстом.
+    v0.5: в промпт даём top-3 существующих убеждений (`#12: текст`) и просим
+    строкой «Отношение: новое | повтор <id> | противоречие <id>»; разбор —
+    split_relation (res['relation'], res['relation_id']). Если строки нет —
+    beliefs.form() падает на эвристику (dup/near/negation). LLM не может
+    адресовать id, которого нет в промпте.
     """
     p = load_params(conn)
     lines = [f"{i + 1}. {str(t)[:300]}" for i, t in enumerate(item_texts[:5])]
-    prompt = ("Твои недавние мысли и выводы:\n" + "\n".join(lines)
-              + "\n\nСформулируй одно убеждение (вывод), которое из них следует.")
-    return chat(conn, prompt, kind="belief", system=p.get("belief_system"),
-                max_tokens=max_tokens)
+    prompt = ("Твои недавние мысли и выводы:\n" + "\n".join(lines))
+    ex = [(int(i), str(t)) for i, t in (existing or [])[:3]]
+    if ex:
+        prompt += ("\n\nУже существующие убеждения:\n"
+                   + "\n".join(f"#{i}: {t[:200]}" for i, t in ex))
+        prompt += ("\n\nСформулируй одно убеждение (вывод), которое из них следует. "
+                   "После убеждения отдельной строкой напиши отношение к существующим: "
+                   "«Отношение: новое» — если это новое; "
+                   "«Отношение: повтор <номер>» — если повторяет существующее; "
+                   "«Отношение: противоречие <номер>» — если противоречит. "
+                   "Номер бери только из списка выше.")
+    else:
+        prompt += "\n\nСформулируй одно убеждение (вывод), которое из них следует."
+    res = chat(conn, prompt, kind="belief", system=p.get("belief_system"),
+               max_tokens=max_tokens)
+    clean, kind, rid = split_relation(res.get("text") or "")
+    if res.get("ok") and res.get("text"):
+        res["text"] = clean
+    res["relation"] = kind
+    res["relation_id"] = rid
+    return res

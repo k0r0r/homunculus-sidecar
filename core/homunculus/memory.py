@@ -28,6 +28,10 @@ DEFAULT_MEMORY_PARAMS = {
     "weights": {"recency": 0.5, "relevance": 3.0, "importance": 2.0},
     "dup_window": 200,
     "reflection_importance": 5.0,  # рефлексия «тяжелее» факта в recall
+    # v0.5: episodes/semantic в recall (флаги — чтобы отключить в soak/тестах)
+    "include_episodes": True,
+    "include_semantic": True,
+    "semantic_importance": 6.0,
 }
 
 _PUNCT = re.compile(r"[^\w\s]+", re.UNICODE)
@@ -167,6 +171,28 @@ def recall(conn, query: str, k: int = 5, now: float | None = None,
             "SELECT id, ts, text FROM reflections ORDER BY id DESC LIMIT 200"):
         rows.append({"ref": f"r:{r['id']}", "kind": "reflection", "id": r["id"],
                      "ts": r["ts"], "text": r["text"], "poignancy": refl_imp})
+    # v0.5: эпизоды (dissolved=0) и семантика — тоже кандидаты recall
+    if p.get("include_episodes", True):
+        try:
+            for r in conn.execute(
+                    "SELECT id, ts, summary, importance FROM episodes "
+                    "WHERE dissolved=0 ORDER BY id DESC LIMIT 200"):
+                rows.append({"ref": f"ep:{r['id']}", "kind": "episode", "id": r["id"],
+                             "ts": r["ts"], "text": r["summary"] or "",
+                             "poignancy": float(r["importance"] or 1.0)})
+        except Exception:
+            pass
+    if p.get("include_semantic", True):
+        sem_imp = float(p.get("semantic_importance",
+                              DEFAULT_MEMORY_PARAMS["semantic_importance"]))
+        try:
+            for r in conn.execute(
+                    "SELECT id, ts, fact FROM semantic ORDER BY id DESC LIMIT 200"):
+                rows.append({"ref": f"sem:{r['id']}", "kind": "semantic", "id": r["id"],
+                             "ts": r["ts"], "text": r["fact"] or "",
+                             "poignancy": sem_imp})
+        except Exception:
+            pass
     if not rows:
         return []
 
