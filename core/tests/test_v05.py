@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -260,6 +261,39 @@ class TestRecallEpisodes(unittest.TestCase):
                                     "include_semantic": False}))
             res = memory.recall(conn, "перезагрузку сервера", k=10, now=1000.0)
             self.assertEqual(res, [])
+            conn.close()
+
+
+class TestDueStarvation(unittest.TestCase):
+    """v0.5.2 (живой прогон 27.12.2026): due-рефлексия не должна голодать.
+
+    Пока trigger <= 0 и энергии < rcost (5), note по 2 ед. съедает всё, что
+    капает (реген 0.167/мин) — due не наступает никогда. Фикс: при назревшей
+    due и нехватке энергии тик идёт в silence(due_pending:save_energy) и копит.
+    """
+
+    def test_due_blocks_spend_and_waits_for_energy(self):
+        from homunculus import tick as tick_mod
+        with tempfile.TemporaryDirectory() as td:
+            conn = _db(td)
+            memory.record_thought(conn, "мысль, накопившая значимость")
+            db.set_meta(conn, "importance_trigger", "0")
+            conn.execute("INSERT INTO energy(ts, reserve, bank) VALUES(?,?,?)",
+                         (time.time(), 2.0, 0.0))
+            conn.execute("INSERT INTO drives(ts, name, value, urgency, cooldown_until)"
+                         " VALUES(?,?,?,?,NULL)", (time.time(), "curiosity", 0.9, 0.9))
+            conn.commit()
+            dec = tick_mod.tick(conn, now=1000.0, dt=0.0, has_events=True)
+            self.assertEqual(dec.action, "silence", dec)
+            self.assertEqual(dec.reason, "due_pending:save_energy")
+
+            # энергии хватило -> due-рефлексия берёт ход
+            conn.execute("INSERT INTO energy(ts, reserve, bank) VALUES(?,?,?)",
+                         (time.time(), 5.0, 0.0))
+            conn.commit()
+            dec2 = tick_mod.tick(conn, now=1001.0, dt=0.0, has_events=True)
+            self.assertEqual(dec2.action, "reflect", dec2)
+            self.assertEqual(dec2.reason, "due:importance_trigger")
             conn.close()
 
 

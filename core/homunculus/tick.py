@@ -163,9 +163,15 @@ def tick(conn, *, now: float | None = None, dt: float | None = None,
     # счётчик сбрасывает сама due-рефлексия (reflect(..., reset_trigger=True)).
     if dec.action != "reflect":
         rcost = int(params.get("cost_tokens", {}).get("reflect", 5))
-        if (reflect_mod.due(conn) and _has_rows(conn, "thoughts")
-                and energy.total() >= rcost):
-            dec = Decision("reflect", "due:importance_trigger", None, 0.0, rcost)
+        if reflect_mod.due(conn) and _has_rows(conn, "thoughts"):
+            if energy.total() >= rcost:
+                dec = Decision("reflect", "due:importance_trigger", None, 0.0, rcost)
+            elif dec.action != "silence":
+                # v0.5.2 (27.12.2026, живой прогон): due назрела, но энергии
+                # меньше rcost — НЕ тратим её на note/dream/belief, копим.
+                # Иначе note по 2 ед. съедает всё, что капает (реген 0.167/мин),
+                # и due-рефлексия голодает вечно (trigger=-72, energy=0).
+                dec = Decision("silence", "due_pending:save_energy", None, 0.0, 0)
 
     # 5) списание энергии и разрядка драйва — ПО ФАКТУ, в settle() после исполнения.
     #    Снимок состояния: при действии или раз в STATE_SAVE_EVERY_S. Тишина не пишет
