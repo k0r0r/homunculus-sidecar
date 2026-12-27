@@ -65,6 +65,19 @@ class TestLoop(unittest.TestCase):
             self.assertEqual(memory.recall(conn, "тест", k=5).__len__() >= 1, True)
             conn.close()
 
+    def test_run_once_accepts_epoch_zero_now(self):
+        """v0.5.4 (ревизия z): now=0.0 (эпоха) — валидное значение, его нельзя
+        молча подменять на time.time(): `now or time.time()` именно это и
+        делал, ломая детерминированные прогоны с фиксированными часами."""
+        with tempfile.TemporaryDirectory() as td:
+            conn = db.connect(os.path.join(td, "c.db"))
+            out = loop.run_once(conn, now=0.0, dt=0.0, has_events=False)
+            self.assertEqual(out["action"], "silence", out)
+            row = conn.execute(
+                "SELECT ts FROM tick_log ORDER BY id DESC LIMIT 1").fetchone()
+            self.assertAlmostEqual(row["ts"], 0.0, places=3)
+            conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

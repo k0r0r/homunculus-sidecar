@@ -170,7 +170,10 @@ def _consume_events(conn, limit: int, motive: str, emo: str, *,
 def run_once(conn, *, now: float | None = None, dt: float | None = None,
              has_events: bool | None = None) -> dict:
     """Один оборот: тик + исполнение выбранного действия + settle по факту."""
-    now = now or time.time()
+    # v0.5.4 (ревизия z): явная проверка None — `now or time.time()` молча
+    # подменяла переданное now=0.0 (эпоха) на текущее время и ломала
+    # воспроизводимость прогонов с фиксированными часами
+    now = time.time() if now is None else now
     dec: Decision = tick(conn, now=now, dt=dt, has_events=has_events)
     out = {"action": dec.action, "reason": dec.reason, "detail": None}
     done = False
