@@ -5,8 +5,9 @@ agent does, thinks its own quiet stream of thoughts, and slowly builds a memory 
 It is **read-only by design** — on the first stage it observes and records, and never
 touches the agent's context, tools or actions.
 
-> Status: early prototype (v0.4). Deterministic core + optional small local LLM
-> (9B class via Ollama) for the actual thoughts. Python 3.12, SQLite only.
+> Status: early prototype (v0.4b.1). Deterministic core + optional small local LLM
+> (9B class via Ollama) for the actual thoughts; embeddings only during the dream phase.
+> Python 3.12, SQLite only.
 
 ---
 
@@ -16,7 +17,7 @@ Big agents are good at doing tasks and bad at *noticing*. They don't wonder, don
 bored, don't remember what happened last Tuesday, don't accumulate a point of view.
 `homunculus-sidecar` is a separate process whose only job is to live beside the agent:
 perceive its activity, let it "digest", form a few thoughts, reflect when enough
-significance has accumulated, and keep an episodic memory of it all.
+significance has accumulated, form beliefs, and keep an episodic memory of it all.
 
 Nothing in the agent is modified. No hooks, no prompt injection, no plugins: the sidecar
 just tails the agent's own message database (SQLite, read-only) and runs its own tick loop.
@@ -79,9 +80,12 @@ Modules (`core/homunculus/`):
 | `affect.py` | compact VAD + a few affects: decay, appraisal, urgency modulation |
 | `action.py` | pure `choose_action(drives, energy, has_events)` → `Decision` |
 | `tick.py` | one tick: regen → drives/affect → choose → `settle` → log |
-| `loop.py` | execute the chosen action, record thoughts/reflections, cost accounting |
+| `loop.py` | execute the chosen action, record thoughts/reflections/beliefs, cost accounting |
 | `memory.py` | thoughts, dedupe, evidence merge, recall scoring |
 | `reflect.py` | `importance_trigger`, focal points → insight (LLM or template) |
+| `beliefs.py` | beliefs: LLM draft + mandatory evidence ids, dedupe, reinforce / supersede |
+| `dream.py` | sleep/consolidation: episodes → semantic, phi dissolution, nostalgia |
+| `embeddings.py` | Ollama `/api/embed` client — used **only** in dream, 0 energy units |
 | `llm.py` | Ollama chat call, poignancy parsing, call log |
 | `nudges.py` | draft hints (never sent) |
 | `observe/observe.py` | read-only tail of the agent's message DB → `events` |
@@ -120,7 +124,7 @@ Every tick — including silences — is written to `tick_log`.
 | regen | 10 units/hour into reserve, overflow → bank |
 | bank decay | half-life 12 h |
 | cost: note | `max(2, n_llm * llm_cost_tokens)` — with `llm_cost_tokens=1`, a 24-event note = 3 LLM calls = 3 units |
-| cost: reflect / nudge / belief / dream | 5 / 3 / 4 / 2 |
+| cost: reflect / nudge / belief / dream | 5 / 3 / 1 / 2 |
 
 Throughput ceiling with an LLM (regen 10/h, 1 unit per thought):
 
@@ -136,10 +140,30 @@ drops. A busy agent produces ~50–60 events/h, so the budget balances with ~25 
 
 - `thoughts` — the stream; `poignancy` (1–10) is stored once at write time;
 - `reflections` — insights over focal thoughts, with `evidence_ids` and `depth`;
+- `beliefs` — statements with `confidence`, `state` (`active` / `superseded`),
+  mandatory `evidence_ids`; a repeat reinforces confidence, a contradiction supersedes;
 - `recall` — `0.5*recency + 3*relevance + 2*importance`, min-max normalised;
   relevance is lexical by default (no embeddings needed to run);
 - dedupe (T2): a near-duplicate thought is not thrown away — new event ids are appended
   to the existing thought's evidence instead of losing the input.
+
+## Dream: consolidation and forgetting
+
+`dream` runs on the `rest` drive and is the only place where embeddings are used:
+
+1. **episodes** — thoughts past `dream_thought_cursor` are folded into an episode
+   (summary + mean poignancy + embedding);
+2. **consolidation** — two episodes with cosine ≥ `semantic_threshold` (0.80) merge into
+   a `semantic` fact (mean vector, `source_ids`), both episodes marked `dissolved`;
+3. **phi** — an episode older than a day whose mean cosine to the freshest episodes is
+   below `phi_threshold` has drifted away from current experience → `semantic`.
+   With `qwen3-embedding` unrelated Russian sentences sit around 0.33 and paraphrases
+   at 0.84–0.91, so the default threshold is 0.20;
+4. **nostalgia** — the least-recently-recalled old episode resurfaces (`last_access`),
+   at most once per cooldown.
+
+Embeddings are 0 energy units (telemetry goes to `embed_calls`), and the embedder is
+not pinned in VRAM: Ollama keeps it for its default 5 minutes after a dream and evicts.
 
 ## Observing an agent
 
@@ -164,12 +188,17 @@ To attach a different agent, write a 50-line adapter that emits the same event t
 ## Configuration
 
 Everything lives in the `meta` table as JSON (`action_params`, `llm_params`,
-`reflect_params`); code holds only defaults.
+`reflect_params`, `belief_params`, `dream_params`, `embed_params`); code holds only
+defaults.
 
 ```json
 // meta.llm_params
-{"enabled": true, "base_url": "http://localhost:11434", "model": "qwen3.5:9b-q4_K_M",
+{"enabled": true, "base_url": "http://127.0.0.1:11434", "model": "qwen3.5:9b-q4_K_M",
  "timeout_s": 20, "max_tokens": 150, "temperature": 0.7, "think": false, "keep_alive": -1}
+
+// meta.embed_params   (only used by dream)
+{"enabled": true, "base_url": "http://127.0.0.1:11434",
+ "model": "qwen3-embedding:4b", "timeout_s": 30}
 
 // meta.action_params
 {"note_batch": 24, "events_per_thought": 8, "note_max_wait_s": 1800,
@@ -177,27 +206,33 @@ Everything lives in the `meta` table as JSON (`action_params`, `llm_params`,
 ```
 
 `llm_params.enabled=false` → the sidecar runs fully deterministic on templates
-(useful for tests and soak runs).
+(useful for tests and soak runs). `embed_params.enabled=false` → dream still folds
+thoughts into episodes; consolidation waits until embeddings are available.
 
 ## Running
 
 ```bash
-python3 -m unittest discover -s core/tests      # ~90 tests, no network, no LLM
+python3 -m unittest discover -s core/tests      # ~100 tests, no network, no LLM
 python3 -m unittest observe/test_observe.py
 python3 runtime/loopd.py --db /var/lib/homunculus/cortex.db --interval 60
-python3 observe/observe.py --state /path/to/agent/state.db --cortex /var/lib/homunculus/cortex.db --loop --interval 5
+python3 observe/observe.py --state-db /var/lib/homunculus/state.db \
+                           --cortex-db /var/lib/homunculus/cortex.db --loop --interval 5
 python3 runtime/watch.py --db /var/lib/homunculus/cortex.db --interval 60
 ```
+
+The systemd units under `runtime/systemd/` assume the project lives in `/opt/homunculus`
+and the databases in `/var/lib/homunculus/` (`state.db` is the *agent's* message DB —
+point it at your own path).
 
 Pause is a file (`STOP`): the loopd sleeps, it does not exit. The watcher reports a pause
 as a note, not an alert; a real alert is "no ticks for 3× interval".
 
 ## Roadmap
 
-- **v0.4b** — live `beliefs` (LLM kind=`belief`, evidence ids, dedupe, confidence/state)
-  and `dream` consolidation (`episodes` → `semantic` when a similarity threshold drops,
-  embeddings computed only during the dream phase);
-- **v0.5** — skills/gene lineage (what the organism learned → capsules), reproduction as
+- **v0.5** — beliefs: let the LLM label the relation to existing beliefs in the same
+  reply (`new | repeat | contradiction`) instead of the lexical heuristic; let `recall`
+  read `episodes` / `semantic`; cap active beliefs (dormant/archive state);
+- **later** — skills/gene lineage (what the organism learned → capsules), reproduction as
   an *emergent* conclusion (a belief that "the world is mortal"), never a timer;
 - **later** — optional feedback channel (a "want" the host agent may read), calibration
   protocol with two independent instances.

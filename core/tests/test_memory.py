@@ -15,7 +15,7 @@ class TestT2AntiLoop(unittest.TestCase):
             conn = db.connect(os.path.join(td, "c.db"))
             r1 = memory.record_thought(conn, "друг вернулся домой вечером.")
             self.assertTrue(r1["written"])
-            r2 = memory.record_thought(conn, "тоха вернулся домой вечером!")
+            r2 = memory.record_thought(conn, "друг вернулся домой вечером!")
             self.assertFalse(r2["written"], r2)
             self.assertEqual(r2["dup_of"], r1["id"])
             self.assertGreaterEqual(r2["sim"], 0.8)
@@ -37,7 +37,7 @@ class TestT2AntiLoop(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             conn = db.connect(os.path.join(td, "c.db"))
             memory.record_thought(conn, "друг вернулся домой вечером")
-            r2 = memory.record_thought(conn, "Маэстро прислал письмо с новым прогоном")
+            r2 = memory.record_thought(conn, "коллега прислал письмо с новым прогоном")
             self.assertTrue(r2["written"], r2)
             self.assertEqual(conn.execute("SELECT count(*) FROM thoughts").fetchone()[0], 2)
             conn.close()

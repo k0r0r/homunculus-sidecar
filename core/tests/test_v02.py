@@ -132,7 +132,7 @@ class TestNudgeRateLimit(unittest.TestCase):
     def test_min_interval_and_evidence(self):
         with tempfile.TemporaryDirectory() as td:
             conn = db.connect(os.path.join(td, "c.db"))
-            memory.record_thought(conn, "коллега нашёл баг в guard на .111")
+            memory.record_thought(conn, "коллега нашёл баг в guard на узле")
             t = 2_000_000.0
             n1 = nudges.from_recall(conn, "guard", now=t)
             self.assertIsNotNone(n1)

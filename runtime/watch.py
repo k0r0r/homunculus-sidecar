@@ -82,7 +82,7 @@ def _unit_info(unit: str = UNIT) -> dict:
 
 
 def _alert(room: str, text: str) -> bool:
-    """Публичная версия: алерт идёт в stdout/journal (Matrix-нотификация — плагин)."""
+    """Публичная версия: алерт идёт в stdout/journal (внешняя нотификация — плагин)."""
     print(text, flush=True)
     return True
 
@@ -157,7 +157,7 @@ def main() -> int:
     ap.add_argument("--db", default=DEFAULT_DB)
     ap.add_argument("--interval", type=float, default=60.0)
     ap.add_argument("--state", default=DEFAULT_STATE)
-    ap.add_argument("--room", default=DEFAULT_ROOM)
+    ap.add_argument("--room", default="")   # публичная версия: нотификация — stdout/journal
     ap.add_argument("--no-alert", action="store_true")
     ap.add_argument("--stop-file", default=str(Path(__file__).resolve().parent / "STOP"))
     ap.add_argument("--unit", default=UNIT)

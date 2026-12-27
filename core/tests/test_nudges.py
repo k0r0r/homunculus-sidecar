@@ -30,7 +30,7 @@ class TestNudges(unittest.TestCase):
     def test_from_recall_builds_candidate_with_evidence(self):
         with tempfile.TemporaryDirectory() as td:
             conn = db.connect(os.path.join(td, "c.db"))
-            memory.record_thought(conn, "коллега нашёл баг в guard на .111")
+            memory.record_thought(conn, "коллега нашёл баг в guard на узле")
             nid = nudges.from_recall(conn, "коллега guard баг", to_who="owner",
                                      drive="connection", urgency=0.7)
             self.assertIsNotNone(nid)
