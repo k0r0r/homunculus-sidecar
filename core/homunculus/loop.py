@@ -22,7 +22,7 @@ from __future__ import annotations
 import json
 import time
 
-from homunculus import affect, beliefs, dream, drives, llm, memory, nudges, reflect
+from homunculus import affect, beliefs, dream, drives, llm, memory, nudges, reflect, wants
 from homunculus.action import Decision, load_params
 from homunculus.tick import settle, tick
 
@@ -161,7 +161,7 @@ def _consume_events(conn, limit: int, motive: str, emo: str, *,
         if r.get("written"):
             reflect.note_poignancy(conn, poig)
             written += 1
-            # v0.6 (Q5, условие 1 ревью): эмоция применяется ТОЛЬКО из LLM
+            # v0.6 (Q5, условие 1 Дональда): эмоция применяется ТОЛЬКО из LLM
             if llm_flag == 1 and emo_label:
                 emotions.append(affect.apply_emotion(
                     conn, emo_label, poig, now, source="llm"))
@@ -182,6 +182,129 @@ def _consume_events(conn, limit: int, motive: str, emo: str, *,
     return out
 
 
+def _grounding_auto(conn) -> bool:
+    """v0.7 grounding hook (Дональд): автопробуждение включается флагом
+    meta['grounding_params']['auto'] = true. Без флага поведение v0.6b/v0.7
+    не меняется ни на один тик (все старые тесты зелёные без правок)."""
+    try:
+        row = conn.execute(
+            "SELECT value FROM meta WHERE key='grounding_params'").fetchone()
+        if not row or not row["value"]:
+            return False
+        return bool((json.loads(row["value"]) or {}).get("auto"))
+    except Exception:
+        return False
+
+
+_GROUNDING_BOOTED: set = set()          # ключи БД, где BOOT уже случился
+_GROUNDING_INERTIA_KEY = "grounding.inertia"
+
+
+def _grounding_boot_key(conn) -> str:
+    """BOOT-пробуждение — один раз на БД, а не на процесс: в одном процессе
+    может быть несколько соединений/баз (bench, тесты). Ключ — путь main-БД."""
+    try:
+        for row in conn.execute("PRAGMA database_list"):
+            if row[1] == "main" and row[2]:
+                return str(row[2])
+    except Exception:
+        pass
+    return f"id:{id(conn)}"
+
+
+class _WallPinnedClock:
+    """wall_ns = now (переданный loop'ом), mono/boot — реальные системные.
+
+    Нужен, чтобы слепок grounding не разъезжался с now: loop передаёт свой
+    now (в тестах/прогонах — фиксированный), а SystemClock дал бы wall_ns
+    реального времени -> ложный clock_resync и отрицательный gap.
+    """
+
+    def __init__(self, wall_ns: int):
+        from homunculus.grounding.providers import SystemClock
+        self._base = SystemClock()
+        self._wall = int(wall_ns)
+
+    def wall_ns(self) -> int:
+        return self._wall
+
+    def mono_ns(self) -> int:
+        return self._base.mono_ns()
+
+    def boot_ns(self) -> int:
+        return self._base.boot_ns()
+
+    def unbiased_ns(self):
+        return self._base.unbiased_ns()
+
+
+def _grounding_inertia(conn) -> dict | None:
+    try:
+        row = conn.execute(
+            "SELECT value FROM meta WHERE key=?", (_GROUNDING_INERTIA_KEY,)).fetchone()
+        if row and row["value"]:
+            return json.loads(row["value"])
+    except Exception:
+        pass
+    return None
+
+
+def _grounding_wake(conn, now: float, *, reason: str = "boot") -> dict:
+    """BOOT/DREAM_EXIT: вызвать orchestrator.wake (G0→G3) и запомнить инерцию.
+
+    Сбой grounding не валит тик — возвращаем {"error": ...}.
+    """
+    try:
+        from homunculus.grounding import orchestrator as _gorch
+        res = _gorch.wake(conn, clock=_WallPinnedClock(int(float(now) * 1e9)),
+                          now=now, load_identity=False)
+        rep = res.report
+        ticks = int(getattr(rep, "inertia_ticks", 0) or 0)
+        if ticks > 0:
+            st = json.dumps({"ticks": ticks, "since": 0})
+            conn.execute(
+                "INSERT INTO meta(key, value) VALUES(?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (_GROUNDING_INERTIA_KEY, st))
+        else:
+            conn.execute("DELETE FROM meta WHERE key=?", (_GROUNDING_INERTIA_KEY,))
+        conn.commit()
+        return {"reason": reason, "scenario": rep.scenario,
+                "surprise": rep.surprise, "gap_s": rep.gap_s,
+                "inertia_ticks": ticks, "identity_mode": rep.identity_mode}
+    except Exception as ge:                          # noqa: BLE001
+        return {"reason": reason, "error": f"{type(ge).__name__}: {ge}"}
+
+
+def _grounding_tick(conn) -> None:
+    """Сдвинуть ticks_since в meta (рампа доверия / блок beliefs)."""
+    st = _grounding_inertia(conn)
+    if not st:
+        return
+    try:
+        st["since"] = int(st.get("since", 0)) + 1
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES(?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (_GROUNDING_INERTIA_KEY, json.dumps(st)))
+        conn.commit()
+    except Exception:
+        pass
+
+
+def _grounding_beliefs_blocked(conn) -> bool:
+    """Инерция сна: новые убеждения временно не создаются (ТЗ §3.3)."""
+    st = _grounding_inertia(conn)
+    if not st:
+        return False
+    try:
+        from homunculus.grounding import core as _gcore
+        return bool(_gcore.beliefs_blocked(int(st.get("ticks", 0)),
+                                           int(st.get("since", 0))))
+    except Exception:
+        return False
+
+
 def run_once(conn, *, now: float | None = None, dt: float | None = None,
              has_events: bool | None = None) -> dict:
     """Один оборот: тик + исполнение выбранного действия + settle по факту."""
@@ -189,8 +312,22 @@ def run_once(conn, *, now: float | None = None, dt: float | None = None,
     # подменяла переданное now=0.0 (эпоха) на текущее время и ломала
     # воспроизводимость прогонов с фиксированными часами
     now = time.time() if now is None else now
+    # v0.7 grounding hook: BOOT-пробуждение один раз на процесс, дальше — тик инерции
+    g_auto = _grounding_auto(conn)
+    g_boot = None
+    if g_auto:
+        bkey = _grounding_boot_key(conn)
+        if bkey not in _GROUNDING_BOOTED:
+            _GROUNDING_BOOTED.add(bkey)
+            g_boot = _grounding_wake(conn, now, reason="boot")
+        else:
+            _grounding_tick(conn)
+    # v0.6b (Q4): пассивное закрытие wants (раз в 15 мин; 0-контактно, без доставки)
+    wrec = wants.reconcile(conn, now=now)
     dec: Decision = tick(conn, now=now, dt=dt, has_events=has_events)
     out = {"action": dec.action, "reason": dec.reason, "detail": None}
+    if g_boot:
+        out["grounding_boot"] = g_boot
     done = False
     cost = None   # v0.3.1: фактическая цена действия (LLM-вызовы), None -> dec.cost_tokens
 
@@ -239,30 +376,60 @@ def run_once(conn, *, now: float | None = None, dt: float | None = None,
         # v0.5.4 (ревизия z): query по-русски — recall лексический, латинское
         # имя драйва обнуляло relevance по русским мыслям (см. drives.DRIVE_RU)
         query = drives.drive_query(dec.top_drive, terms)
-        out["detail"] = nudges.from_recall(
+        nid = nudges.from_recall(
             conn, query=query, to_who=p.get("nudge_to_who", "owner"),
             drive=dec.top_drive, urgency=dec.top_urgency, now=now)
-        done = out["detail"] is not None
+        out["detail"] = nid
+        done = nid is not None
+        # v0.6b (Q4): nudge-черновик рождает want (открытую петлю) — 1 nudge -> 1
+        # want, strength=urgency; дубль по тексту гасит add_want сам.
+        if nid is not None:
+            nrow = conn.execute("SELECT what FROM nudges WHERE id=?", (nid,)).fetchone()
+            if nrow is not None and 0 < len(str(nrow["what"]).split()):
+                wants.add_want(conn, nrow["what"],
+                               strength=float(dec.top_urgency or 0.5),
+                               source=f"nudge:{nid}")
 
     elif dec.action == "belief":
         # v0.4b: живые убеждения — LLM kind='belief' + evidence_ids + дедуп
-        res = beliefs.form(conn, now=now)
-        out["detail"] = res
-        if res and res.get("llm") is not None:
-            out["llm"] = res["llm"]
-        done = bool(res and (res.get("written") or res.get("action") == "reinforced"))
+        # v0.7 grounding hook: инерция сна блокирует новые убеждения (ТЗ §3.3)
+        if g_auto and _grounding_beliefs_blocked(conn):
+            out["belief_blocked"] = "inertia"
+        else:
+            res = beliefs.form(conn, now=now)
+            out["detail"] = res
+            if res and res.get("llm") is not None:
+                out["llm"] = res["llm"]
+            done = bool(res and (res.get("written") or res.get("action") == "reinforced"))
 
     elif dec.action == "dream":
+        # v0.7 grounding (Алина): pre_sleep_snapshot на входе в dream — якорь
+        # для DREAM_EXIT (G0 при пробуждении сравнит тело с этим слепком).
+        # Сбой grounding не имеет права сорвать сон.
+        try:
+            from homunculus.grounding import persist as _gpersist
+            from homunculus.grounding.providers import collect_snapshot
+            _clk = _WallPinnedClock(int(float(now) * 1e9))
+            _snap = collect_snapshot(conn, clock=_clk)
+            out["pre_sleep"] = _gpersist.write_pre_sleep_snapshot(
+                conn, now=now, snapshot=_snap)
+        except Exception as _ge:                     # noqa: BLE001
+            out["grounding_error"] = f"{type(_ge).__name__}: {_ge}"
         # v0.4b: сон/консолидация — episodes + эмбеддинги (только здесь) + semantic
         res = dream.dream(conn, now=now)
         out["detail"] = res
         done = bool(res.get("episodes_made") or res.get("consolidated")
                     or res.get("phi_semantic") or res.get("nostalgia"))
+        # v0.7 grounding hook: DREAM_EXIT — сравнить тело с pre_sleep-слепком
+        if g_auto:
+            out["grounding_dream_exit"] = _grounding_wake(conn, now, reason="dream_exit")
 
-    # v0.6 (Q5, условие 2 ревью): не двойной счёт — для note stub-APPRAISAL
+    # v0.6 (Q5, условие 2 Дональда): не двойной счёт — для note stub-APPRAISAL
     # в settle() НЕ применяем (эмоцию даёт LLM-строка; при выключенной LLM
     # note аффект не меняет вовсе — детерминизм soak цел). Stub остаётся для
     # silence/boredom и прочих действий.
     settle(conn, dec, done=done, now=now, cost=cost,
            appraisal=(dec.action != "note"))
+    if not wrec.get("skipped") and (wrec.get("done") or wrec.get("expired")):
+        out["wants_reconcile"] = wrec
     return out

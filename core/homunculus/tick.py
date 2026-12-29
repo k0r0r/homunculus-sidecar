@@ -70,16 +70,28 @@ def has_new_events(conn) -> bool:
 
 
 def events_ready(conn, params: dict, now: float) -> bool:
-    """Пора ли делать note (v0.3): пачка note_batch набрана ИЛИ старейшее
-    необработанное событие ждёт дольше note_max_wait_s."""
+    """Пора ли делать note (v0.3 + v0.6b Q2): пачка note_batch набрана ЛИБО
+    сумма значимости очереди >= note_poignancy_ready (default 60) ЛИБО
+    старейшее необработанное событие ждёт дольше note_max_wait_s.
+
+    note_poignancy_ready = 0 (или ключа нет в meta) -> sum-гейт выключен,
+    ворота ровно как в v0.6a (count + max_wait). NULL в poignancy (легаси)
+    даёт SUM=NULL -> срабатывает только счётный гейт.
+    """
     row = conn.execute(
-        "SELECT count(*) AS n, MIN(ts) AS oldest FROM events WHERE processed=0"
+        "SELECT count(*) AS n, MIN(ts) AS oldest, SUM(poignancy) AS s "
+        "FROM events WHERE processed=0"
     ).fetchone()
     n = int(row["n"] or 0)
     if n <= 0:
         return False
     if n >= int(params.get("note_batch", 10)):
         return True
+    ready = float(params.get("note_poignancy_ready", 0) or 0)
+    if ready > 0:
+        s = row["s"]
+        if s is not None and float(s) >= ready:
+            return True
     oldest_raw = row["oldest"]
     oldest = float(oldest_raw) if oldest_raw is not None else now
     return (now - oldest) >= float(params.get("note_max_wait_s", 1800))

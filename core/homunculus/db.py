@@ -216,8 +216,58 @@ UPDATE episodes SET last_access = ts WHERE last_access IS NULL;
 CREATE INDEX IF NOT EXISTS idx_episodes_last_access ON episodes(last_access, ts);
 """
 
+MIGRATION_9 = """
+-- v0.6b (Q2, 29.12.2026): poignancy событий по ролям.
+-- Колонка events.poignancy существует с миграции 1, но до v0.6b observe её не
+-- писал (NULL). Backfill легаси из payload_json: user=5, assistant=2,
+-- tool(error)=8, tool(ok)=1, прочее=1. json_valid защищает от битого JSON.
+UPDATE events SET poignancy = CASE
+    WHEN json_valid(payload_json)
+         AND json_extract(payload_json, '$.role') = 'user' THEN 5
+    WHEN json_valid(payload_json)
+         AND json_extract(payload_json, '$.role') = 'assistant' THEN 2
+    WHEN json_valid(payload_json)
+         AND json_extract(payload_json, '$.role') = 'tool'
+         AND json_extract(payload_json, '$.status') = 'error' THEN 8
+    WHEN json_valid(payload_json)
+         AND json_extract(payload_json, '$.role') = 'tool' THEN 1
+    ELSE 1
+END
+WHERE poignancy IS NULL;
+"""
+
+MIGRATION_10 = """
+-- v0.7 grounding (Алина, 29.12.2026): якорь тела и журнал воплощения.
+-- body_anchor — история якорей (append, аудит; истина при загрузке = meta['anchor']
+-- + внешний <stem>.anchor.json); embodiment_log — журнал пробуждений, копится
+-- в v0.6/0.7 и на поведение в v0.6 не влияет.
+CREATE TABLE IF NOT EXISTS body_anchor (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts              REAL NOT NULL,
+    body_uuid       TEXT,
+    lineage_id      TEXT,
+    place_hash      TEXT,
+    soul_hash       TEXT,
+    instance_epoch  INTEGER NOT NULL DEFAULT 0,
+    planned_sleep_s REAL,
+    pre_sleep_json  TEXT,
+    anchor_json     TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_body_anchor_ts ON body_anchor(ts);
+CREATE TABLE IF NOT EXISTS embodiment_log (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts          REAL NOT NULL,
+    place_hash  TEXT,
+    gap_s       REAL,
+    surprise    REAL,
+    class       TEXT,
+    drift_json  TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_embodiment_log_ts ON embodiment_log(ts);
+"""
+
 MIGRATIONS = [MIGRATION_1, MIGRATION_2, MIGRATION_3, MIGRATION_4, MIGRATION_5, MIGRATION_6,
-              MIGRATION_7, MIGRATION_8]
+              MIGRATION_7, MIGRATION_8, MIGRATION_9, MIGRATION_10]
 
 
 def connect(path: str | Path) -> sqlite3.Connection:

@@ -256,7 +256,7 @@ def generate_thought(conn, event_lines: list[str], *, drive: str | None = None,
                      max_tokens: int | None = None) -> dict:
     """Собрать prompt из событий и получить одну мысль (source='llm')."""
     p = load_params(conn)
-    # v0.5.3 (27.12.2026): потолок строк поднят 8 -> 16, чтобы
+    # v0.5.3 (Дональд 27.12.2026): потолок строк поднят 8 -> 16, чтобы
     # events_per_thought=10/12 реально доходил до промпта (раньше срез [:8]
     # молча резал чанк 10 до 8 и потолок событий/ч не поднимался).
     lines = [f"{i + 1}. {str(t)[:220]}" for i, t in enumerate(event_lines[:16])]
@@ -268,7 +268,7 @@ def generate_thought(conn, event_lines: list[str], *, drive: str | None = None,
     prompt = ("Вот что только что прошло перед тобой (последние события агента):\n"
               + "\n".join(lines)
               + ("\n\nТвоё состояние: " + ", ".join(state) + "." if state else ""))
-    # v0.6 (Q7, 27.12.2026): «Значимость: N» ПЕРВОЙ строкой — раньше
+    # v0.6 (Q7, Дональд 27.12.2026): «Значимость: N» ПЕРВОЙ строкой — раньше
     # она была последней и гибла первой при обрезке max_tokens=150, поэтому
     # split_poignancy не находил её и poignancy падала в дефолт 1.0.
     ask_poig = bool(p.get("poignancy_llm", True))
@@ -295,7 +295,7 @@ def generate_thought(conn, event_lines: list[str], *, drive: str | None = None,
     clean, poig = split_poignancy(clean)
     if res.get("ok") and res.get("text"):
         res["text"] = clean
-    # v0.6 (Q7, условие ревью): 2.5 только для trunc (модель увлеклась,
+    # v0.6 (Q7, условие Дональда): 2.5 только для trunc (модель увлеклась,
     # ответ упёрся в max_tokens); no-line — честный 1.0. Телеметрия — в meta.
     if poig is not None:
         src, poig_v = "line", float(poig)

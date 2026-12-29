@@ -1,7 +1,7 @@
 """test_v06a.py — v0.6a: Q7 (poignancy первой строкой + источник), Q3 (VAD
 производное, dominant()->None), Q5 (эмоция из LLM -> affect).
 
-Условия ревью (27.12.2026), зашитые в тесты:
+Условия Дональда (27.12.2026), зашитые в тесты:
   1) эмоция применяется только при source='llm' (LLM off -> affect не меняется);
   2) нет двойного счёта: для note stub-APPRAISAL в settle() не применяется;
   3) телеметрия: meta.poignancy_source_counts, meta.emotion_counts,

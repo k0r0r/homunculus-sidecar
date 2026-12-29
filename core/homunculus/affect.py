@@ -260,7 +260,7 @@ def apply_emotion(conn, label: str | None, poignancy: float, now: float,
                   *, source: str = "llm") -> dict:
     """Применить эмоцию от LLM к аффекту (load -> apply -> save).
 
-    v0.6 (Q5, условия ревью):
+    v0.6 (Q5, условия Дональда):
       1) только source='llm' — при llm.enabled=false эмоция не применяется;
       2) НЕ мутировать объект до settle: settle() перечитывает affect из БД,
          поэтому отдельная запись load-apply-save после record_thought;

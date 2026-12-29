@@ -5,7 +5,7 @@ agent does, thinks its own quiet stream of thoughts, and slowly builds a memory 
 It is **read-only by design** — on the first stage it observes and records, and never
 touches the agent's context, tools or actions.
 
-> Status: early prototype (v0.5.3). Deterministic core + optional small local LLM
+> Status: v0.7.2. Deterministic core + optional small local LLM
 > (9B class via Ollama) for the actual thoughts; embeddings only during the dream phase.
 > Python 3.12, SQLite only.
 
@@ -89,6 +89,12 @@ Modules (`core/homunculus/`):
 | `llm.py` | Ollama chat call, poignancy parsing, call log |
 | `nudges.py` | draft hints (never sent) |
 | `observe/observe.py` | read-only tail of the agent's message DB → `events` |
+| `grounding/contracts.py` | frozen shapes: `ProprioceptiveSnapshot`, `ProbeContext`, `GroundingReport`, `GroundingToken`, `IdentityState` |
+| `grounding/providers.py` | G0 Sense: read-only probes of place/soma/viscera/time (< 50 ms, no root/network/subprocess) |
+| `grounding/core.py` | G1 math: `compare` (clock split, gap, surprise S∈[0,1), inertia), `classify`, `plan_effects`, token sign/verify |
+| `grounding/identity.py` | G3 gate: `IdentityLoader.load(token)` — "Who am I?" only after "Where am I?" |
+| `grounding/persist.py` | anchor (`meta['anchor']` + `<stem>.anchor.json`), `body_anchor`, `embodiment_log`, `pre_sleep`, `soul_lease` |
+| `grounding/orchestrator.py` | G0→G1→G2→G3: awakening event, bridge thought, drives/affect, anchor update |
 
 Runtime (`runtime/`): `loopd.py` (tick loop, `--interval`, STOP-file = pause),
 `watch.py` (liveness/health checker), `systemd/` units.
@@ -177,6 +183,59 @@ drops. An aged `importance_trigger` pauses spending until the 5-unit reflection 
 Embeddings are 0 energy units (telemetry goes to `embed_calls`), and the embedder is
 not pinned in VRAM: Ollama keeps it for its default 5 minutes after a dream and evicts.
 
+## Waking up: "Where am I? → Who am I?" (v0.7)
+
+A process that starts, or leaves a dream, first asks **where it is** — and only then
+**who it is**. Loading identity (SOUL, beliefs, open wants) requires a `GroundingToken`
+issued by a finished grounding pass; `IdentityLoader.load(None)` raises `TypeError`.
+
+1. **G0 Sense** (`providers.py`) — a read-only proprioceptive snapshot, p95 < 50 ms,
+   stdlib only, no root, no network, no subprocess:
+   - L0 place: `place_hash = sha256(salt | machine_id | hostname | cpu_model | ram_total | os_family)`
+     (raw host identifiers never leave the snapshot);
+   - L1 soma: os/arch, effective cores, RAM total/available, load, disk free, VRAM free (best effort);
+   - L2 viscera: `body_uuid`, `lineage_id`, `instance_epoch`, `db_ident` (st_dev, st_ino),
+     db/wal size, `user_version`, `quick_header_ok`, `soul_hash`, energy, backlog, `llm_tps_ema`;
+   - L3 time: `wall_ns`, `mono_ns`, `boot_ns`, `unbiased_ns`, `tick_seq`.
+2. **G1 Proto-Self & Compare** (`core.py`) — split the clocks: `clock_resync`
+   (Δt_wall < −2 s → NTP rollback, gap = 0), `host_rebooted` (boot_now < boot_prev − 5 s),
+   `suspension` (max(0, Δt_boot − Δt_mono) > 60 s), `gap = max(0, Δt_wall − planned_sleep_s)`.
+   Surprise `S = 1 − exp(−Σ W_ch·e_ch) ∈ [0,1)` over channels (identity 1.2, interoception 0.6,
+   functional 0.4, time 0.8), each metric with a dead zone (5 % of scale) and an asymmetric
+   penalty ×2 toward the survival edge (RAM↓, disk↓, tps↓, backlog↑, load↑, energy↓).
+   Sleep inertia: `inertia_ticks = ceil(3·S)` when `S ≥ T_lo (0.25)`, trust ramp
+   `π(t) = min(1, (t+1)/10)`, new beliefs are blocked while the inertia lasts.
+3. **Scenario** (strict priority): `COLD_BOOT → FORK → AMNESIAC → MIGRATED → REBOOTED →
+   DISORIENTED → OVERSLEPT → NORMAL`. `FORK` = a live `soul_lease` from another `place_hash`;
+   `AMNESIAC` = broken DB header / changed `soul_hash` / swapped `body_uuid` / DB rolled back
+   (`anchor.json` newer than `meta`); `OVERSLEPT` = same body, `gap > max(1 h, 1.5·plan)`, `S < T_lo`.
+4. **G2 Orient** (optional) — at most **one** LLM call, *without* SOUL or biography, only when
+   `S ≥ T_high (0.60)` or `MIGRATED`/`AMNESIAC`. In `NORMAL` — zero LLM calls.
+5. **G3 Identity Gate** (`identity.py`) — `NORMAL/OVERSLEEP/REBOOTED/DISORIENTED/MIGRATED/COLD_BOOT`
+   → full load; `AMNESIAC` → read-only degraded + restore task; `FORK` → identity **not** loaded,
+   narrative halted until an operator arbitrates.
+
+Traces written on awakening (`orchestrator.wake`): one idempotent `events` row
+`kind='system.awakening'` (`message_uid = grounding:awakening:<body_uuid>:<epoch>:<tick_seq>`),
+one deterministic bridge thought ("Пробуждение. Прошло X ч Y мин (план Z ч). Тело: …"),
+drive/affect deltas, an `embodiment_log` row, EMA accumulators, and the anchor update
+(`last_wake_ts`, `last_snapshot`, `suspend_debt`, `bump_epoch` when the body moved/rebooted).
+
+**Soul lease (FORK detector).** Each `wake()` renews `anchor['soul_lease'] =
+{place_hash, expires_ns = now + lease_ttl_s}` (default 300 s) — without touching
+`body_anchor` — and entering a dream releases it (`expires_ns = 0`). So a *planned*
+move (sleep → copy DB → wake) reads as `MIGRATED`, while copying a *live* host gives
+`FORK` until the lease expires.
+
+**Hook in the loop** (`loop.py`, off by default): set `meta['grounding_params']['auto'] = true`
+→ the first `run_once` of a process performs a BOOT `wake()`, and leaving `dream` performs a
+DREAM_EXIT `wake()` (comparing against the `pre_sleep` snapshot written on entering the dream).
+Without the flag the loop behaves exactly like v0.6b.
+
+Schema (migration 10, `user_version = 10`): `body_anchor` (anchor history, append-only)
+and `embodiment_log` (ts, place_hash, gap_s, surprise, class, drift_json) + `meta['embodiment_state']`
+slow EMAs (kept in v0.7 for later trends, no behavioural effect yet).
+
 ## Observing an agent
 
 The default adapter reads an SQLite database with a `messages` table:
@@ -215,6 +274,10 @@ defaults.
 // meta.action_params
 {"note_batch": 24, "events_per_thought": 8, "note_max_wait_s": 1800,
  "events_first": true, "llm_cost_tokens": 1}
+
+// meta.grounding_params   (v0.7)
+{"auto": false, "soul_path": "", "soul_hash": "", "anchor_file": null,
+ "vram_budget_ms": 2.0, "llm_tps_window": 20, "lease_ttl_s": 300.0}
 ```
 
 `llm_params.enabled=false` → the sidecar runs fully deterministic on templates
@@ -225,9 +288,9 @@ thoughts into episodes; consolidation waits until embeddings are available.
 
 ```bash
 # from the repo root; -t core makes the tests importable from anywhere
-python3 -m unittest discover -s core/tests -t core   # 126 tests, no network, no LLM
+python3 -m unittest discover -s core/tests -t core   # 236 tests, no network, no LLM
 python3 -m unittest discover -s tests                # ...same, from inside core/
-python3 -m unittest observe/test_observe.py           # 6 tests
+python3 -m unittest observe/test_observe.py           # 7 tests
 python3 runtime/loopd.py --db /var/lib/homunculus/cortex.db --interval 60
 python3 observe/observe.py --state-db /var/lib/homunculus/state.db \
                            --cortex-db /var/lib/homunculus/cortex.db --loop --interval 5
@@ -246,6 +309,12 @@ as a note, not an alert; a real alert is "no ticks for 3× interval".
 - **v0.5** (done) — beliefs: the LLM labels the relation to existing beliefs in the
   same reply (`new | repeat | contradiction`), lexical heuristic as fallback; `recall`
   reads `episodes` / `semantic`; `max_active_hard` caps active beliefs (`dormant`);
+- **v0.6** (done) — poignancy by role for queue events (user 5, tool-error 8, tool 1,
+  assistant 2) + sum gate; `wants` from nudges (open loops) with passive reconcile;
+  VAD derived from affects; LLM emotion → affect with telemetry;
+- **v0.7** (done) — grounding: "Where am I? → Who am I?" (proprioceptive snapshot,
+  surprise, sleep inertia, scenario classification, identity gate, `embodiment_log`,
+  `soul_lease` FORK detector, loop hook for BOOT / DREAM_EXIT);
 - **later** — skills/gene lineage (what the organism learned → capsules), reproduction as
   an *emergent* conclusion (a belief that "the world is mortal"), never a timer;
 - **later** — optional feedback channel (a "want" the host agent may read), calibration

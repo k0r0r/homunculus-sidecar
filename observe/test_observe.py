@@ -112,6 +112,30 @@ class TestObserve(unittest.TestCase):
             self.assertIn("boom", errs[0]["content"])
             self.assertTrue(all(p["content"].startswith("tool:") for p in payloads))
 
+    def test_poignancy_by_role(self):
+        """v0.6b (Q2): observe пишет poignancy — user=5, assistant=2,
+        tool ok=1, tool error=8."""
+        with tempfile.TemporaryDirectory() as td:
+            sdb = str(Path(td) / "state.db")
+            cdbp = str(Path(td) / "cortex.db")
+            make_state_db(sdb)
+            c = sqlite3.connect(sdb)
+            c.executemany(
+                "INSERT INTO messages(session_id, role, content, tool_name, timestamp,"
+                " message_uid, active, compacted) VALUES(?,?,?,?,?,?,?,?)",
+                [("s1", "tool", json.dumps({"error": "boom"}), "terminal", 104.0, "p1", 1, 0)])
+            c.commit()
+            c.close()
+            state = observe.open_state_ro(sdb)
+            cortex = cdb.connect(cdbp)
+            observe.poll_once(state, cortex, 100)
+            got = {r["message_uid"]: r["poignancy"] for r in cortex.execute(
+                "SELECT message_uid, poignancy FROM events").fetchall()}
+            self.assertEqual(got["u1"], 5)    # user
+            self.assertEqual(got["u2"], 2)    # assistant
+            self.assertEqual(got["u4"], 1)    # tool ok («вывод»)
+            self.assertEqual(got["p1"], 8)    # tool error (json error)
+
     def test_init_cursor_skips_history(self):
         """Первый запуск: курсор на MAX(id) -> история не затягивается в events."""
         with tempfile.TemporaryDirectory() as td:

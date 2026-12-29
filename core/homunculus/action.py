@@ -78,6 +78,10 @@ DEFAULT_PARAMS = {
     # при входе ~48 соб/ч (6 ч: processed 3.5%). Энергетический гейт остаётся.
     "note_batch": 20,
     "note_max_wait_s": 1800,
+    # v0.6b (Q2, 29.12.2026): сумма poignancy очереди (user=5, tool-error=8,
+    # tool-ok=1, assistant=2) — гейт «значимость набралась». 0 -> выключен
+    # (поведение v0.6a: только count/max_wait).
+    "note_poignancy_ready": 60,
     "events_first": True,
     # v0.3.1 (коллега, 27.12.2026): цена LLM-мысли в единицах энергии. Стоимость
     # note при включённой LLM = max(cost_tokens, число_LLM_вызовов * llm_cost_tokens):

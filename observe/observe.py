@@ -25,6 +25,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "core"))
 from homunculus import db as cdb  # noqa: E402
+from homunculus.events import event_poignancy  # noqa: E402  (v0.6b, Q2)
 
 DEFAULT_STATE_DB = "/var/lib/homunculus/state.db"
 DEFAULT_CORTEX_DB = "/var/lib/homunculus/cortex.db"
@@ -112,6 +113,7 @@ def row_to_event(row: sqlite3.Row) -> tuple:
             "compacted": row["compacted"],
             "raw_omitted": True,
         }
+        poig = event_poignancy("tool", status)      # v0.6b (Q2)
     else:
         payload = {
             "message_id": row["id"],
@@ -122,6 +124,7 @@ def row_to_event(row: sqlite3.Row) -> tuple:
             "has_tool_calls": bool(row["tool_calls"]),
             "compacted": row["compacted"],
         }
+        poig = event_poignancy(row["role"])          # v0.6b (Q2)
     uid = row["message_uid"] or f"state_db:{row['id']}"
     return (
         float(row["timestamp"] or 0.0),
@@ -130,6 +133,7 @@ def row_to_event(row: sqlite3.Row) -> tuple:
         row["session_id"],
         uid,
         json.dumps(payload, ensure_ascii=False),
+        poig,
     )
 
 
@@ -143,8 +147,8 @@ def poll_once(state: sqlite3.Connection, cortex: sqlite3.Connection, limit: int 
     for row in rows:
         ev = row_to_event(row)
         cur = cortex.execute(
-            "INSERT OR IGNORE INTO events(ts, source, kind, session_id, message_uid, payload_json) "
-            "VALUES(?,?,?,?,?,?)",
+            "INSERT OR IGNORE INTO events(ts, source, kind, session_id, message_uid, "
+            "payload_json, poignancy) VALUES(?,?,?,?,?,?,?)",
             ev,
         )
         if cur.rowcount:
